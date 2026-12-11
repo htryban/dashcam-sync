@@ -151,6 +151,7 @@ public class SyncService extends Service {
 
     private void work(boolean probe, String why, boolean linkTest) {
         long t0 = System.currentTimeMillis();
+        dsLaunched = false;
         log.log("=== " + (linkTest ? "LINKTEST" : probe ? "PROBE" : "SYNC") + " triggered by " + why + " at " + new java.util.Date(t0));
         PowerManager.WakeLock wl = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dashcamsync:run");
         WifiManager.WifiLock wfl = getSystemService(WifiManager.class).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "dashcamsync:wifi");
@@ -178,6 +179,7 @@ public class SyncService extends Service {
                     if (pw.isEmpty()) throw new IllegalStateException("LINKTEST needs the stored password setting (run a normal sync once or SET password)");
                 } else {
                     ssid = prepareCamera(ssid);
+                    if (!probe) launchDriveSmarter();
                     pw = Prefs.password(this);
                 }
                 linkIface = Prefs.get(this, "iface_name").trim();
@@ -280,6 +282,7 @@ public class SyncService extends Service {
             if (hs != null) {
                 try { hs.stop(); } catch (Throwable t) { log.log("hotspot stop failed: " + t); }
             }
+            if (!probe && !linkTest) launchDriveSmarter();
             if (wfl.isHeld()) wfl.release();
             if (wl.isHeld()) wl.release();
         }
@@ -291,6 +294,27 @@ public class SyncService extends Service {
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
     }
+
+    private boolean dsLaunched;
+
+    /** Starts Drive Smarter's foreground service (not exported, so via su) once per run, if enabled. */
+    private void launchDriveSmarter() {
+        if (dsLaunched || !Prefs.flag(this, "drive_smarter")) return;
+        dsLaunched = true;
+        try {
+            Process p = new ProcessBuilder("su", "-c",
+                    "am start-foreground-service --user 0 -n " + DS_SERVICE + " -a ACTION_START")
+                    .redirectErrorStream(true).start();
+            p.getOutputStream().close();
+            String out = new String(p.getInputStream().readAllBytes()).trim().replace('\n', ' ');
+            int rc = p.waitFor();
+            log.log("Drive Smarter start: " + (rc == 0 && !out.contains("Error") ? "OK" : "FAILED (exit " + rc + ")") + (out.isEmpty() ? "" : " - " + out));
+        } catch (Throwable t) {
+            log.log("Drive Smarter start failed: " + t);
+        }
+    }
+
+    static final String DS_SERVICE = "com.cedarelectronics.smartsight/.service.DSForegroundService";
 
     /** Initial delay, then BLE provisioning (camera AP password, WIFI_MODE -> AP 5 GHz). Returns the SSID to use. */
     private String prepareCamera(String ssid) throws InterruptedException {
