@@ -179,7 +179,11 @@ public class SyncService extends Service {
                     if (pw.isEmpty()) throw new IllegalStateException("LINKTEST needs the stored password setting (run a normal sync once or SET password)");
                 } else {
                     ssid = prepareCamera(ssid);
-                    if (!probe && stopRequest == null) launchDriveSmarter();
+                    if (!probe && stopRequest == null) {
+                        if (DriveSmarter.enabled(this) && DriveSmarter.knowsCamera(log, Prefs.get(this, "cam_ble")))
+                            log.log("Drive Smarter still has this camera registered (it would connect to it and stop the camera's file server): starting it after the sync instead");
+                        else launchDriveSmarter();
+                    }
                     pw = Prefs.password(this);
                 }
                 linkIface = Prefs.get(this, "iface_name").trim();

@@ -273,7 +273,8 @@ public final class SyncEngine {
         sum.wanted = attempted;
         sum.bytes = moved[0];
         sum.seconds = (System.nanoTime() - start) / 1e9;
-        long avg = sum.downloaded > 0 ? completed[0] / sum.downloaded : cfg.estClipBytes;
+        // A handful of clips (or one short clip still being recorded) is no basis for an average.
+        long avg = sum.downloaded >= 3 ? completed[0] / sum.downloaded : cfg.estClipBytes;
         sum.remainingBytes = stopped() ? (long) Math.max(0, total - sum.downloaded - sum.skipped - sum.failed) * avg : 0;
     }
 

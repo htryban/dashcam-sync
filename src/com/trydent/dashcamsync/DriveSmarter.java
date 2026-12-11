@@ -22,6 +22,27 @@ final class DriveSmarter {
         su(log, "stop", "am force-stop --user 0 " + PKG);
     }
 
+    /**
+     * True if Drive Smarter's device database still mentions the camera's BLE address. Drive Smarter then
+     * connects to the camera itself, which shuts off the camera's HTTP server mid-sync. A false positive
+     * (stale bytes of a deleted row) only delays the launch until the sync is done.
+     */
+    static boolean knowsCamera(Logger log, String camBle) {
+        if (camBle == null || camBle.trim().isEmpty()) return false;
+        String db = "/data/user/0/" + PKG + "/databases/smart_sight_database";
+        try {
+            Process p = new ProcessBuilder("su", "-c", "grep -l -F -i '" + camBle.trim().replace("'", "") + "' " + db + " " + db + "-wal 2>/dev/null")
+                    .redirectErrorStream(true).start();
+            p.getOutputStream().close();
+            String out = new String(p.getInputStream().readAllBytes()).trim();
+            p.waitFor();
+            return !out.isEmpty();
+        } catch (Throwable t) {
+            log.log("Drive Smarter camera check failed: " + t);
+            return false;
+        }
+    }
+
     private static void su(Logger log, String what, String cmd) {
         try {
             Process p = new ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start();
