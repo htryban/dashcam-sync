@@ -23,23 +23,37 @@ final class DriveSmarter {
     }
 
     /**
-     * True if Drive Smarter's device database still mentions the camera's BLE address. Drive Smarter then
-     * connects to the camera itself, which shuts off the camera's HTTP server mid-sync. A false positive
-     * (stale bytes of a deleted row) only delays the launch until the sync is done.
+     * True if Drive Smarter's dash_camera table still lists the camera's BLE address. Drive Smarter then
+     * connects to the camera itself, which shuts off the camera's HTTP server mid-sync. Queried with the
+     * chroot's sqlite3 on a copy of the database (deleted rows leave the address in the raw file bytes, so a
+     * plain grep can't tell). Falls back to that grep if sqlite3 isn't there; an error just delays the launch.
      */
-    static boolean knowsCamera(Logger log, String camBle) {
-        if (camBle == null || camBle.trim().isEmpty()) return false;
+    static boolean knowsCamera(Logger log, String camBle, String chroot) {
+        if (camBle == null) return false;
+        String addr = camBle.trim().replaceAll("[^0-9A-Fa-f:]", "");
+        if (addr.isEmpty()) return false;
         String db = "/data/user/0/" + PKG + "/databases/smart_sight_database";
+        String root = (chroot == null || chroot.trim().isEmpty()) ? "/data/local/debian" : chroot.trim();
+        String tmp = root + "/tmp/dashcamsync-dscheck";
+        String cmd = "rm -rf " + tmp + "; mkdir -p " + tmp + " && cp " + db + " " + tmp + "/db && "
+                + "{ cp " + db + "-wal " + tmp + "/db-wal 2>/dev/null; true; } && "
+                + "if [ -x " + root + "/usr/bin/sqlite3 ]; then "
+                + "chroot " + root + " /usr/bin/sqlite3 /tmp/dashcamsync-dscheck/db \"select 'n=' || count(*) from dash_camera where upper(deviceAddress)=upper('" + addr + "');\"; "
+                + "else grep -q -F -i '" + addr + "' " + tmp + "/db " + tmp + "/db-wal 2>/dev/null && echo n=1 || echo n=0; fi; rm -rf " + tmp;
         try {
-            Process p = new ProcessBuilder("su", "-c", "grep -l -F -i '" + camBle.trim().replace("'", "") + "' " + db + " " + db + "-wal 2>/dev/null")
-                    .redirectErrorStream(true).start();
+            Process p = new ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start();
             p.getOutputStream().close();
             String out = new String(p.getInputStream().readAllBytes()).trim();
             p.waitFor();
-            return !out.isEmpty();
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("n=(\\d+)").matcher(out);
+            if (!m.find()) {
+                log.log("Drive Smarter camera check inconclusive (" + out.replace('\n', ' ') + "): treating as registered");
+                return true;
+            }
+            return !m.group(1).equals("0");
         } catch (Throwable t) {
             log.log("Drive Smarter camera check failed: " + t);
-            return false;
+            return true;
         }
     }
 

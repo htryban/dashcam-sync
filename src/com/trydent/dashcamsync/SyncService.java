@@ -180,7 +180,7 @@ public class SyncService extends Service {
                 } else {
                     ssid = prepareCamera(ssid);
                     if (!probe && stopRequest == null) {
-                        if (DriveSmarter.enabled(this) && DriveSmarter.knowsCamera(log, Prefs.get(this, "cam_ble")))
+                        if (DriveSmarter.enabled(this) && DriveSmarter.knowsCamera(log, Prefs.get(this, "cam_ble"), Prefs.get(this, "chroot")))
                             log.log("Drive Smarter still has this camera registered (it would connect to it and stop the camera's file server): starting it after the sync instead");
                         else launchDriveSmarter();
                     }
