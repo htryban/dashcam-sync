@@ -167,6 +167,20 @@ public class HarnessTest {
             check("truncated JSON salvaged", t.salvaged && t.entries.size() == 1 && t.total == 995 && t.entries.get(0).category.equals("Event"), t.entries + "");
             Listing.Result e = Listing.parse("{\"msg_id\":9,\"rval\":0,\"type\":\"Favorites\",\"total\":0,\"param\":[]}", "Favorite", nul);
             check("empty Favorites listing", e.entries.isEmpty() && e.total == 0, "" + e.entries);
+            {
+                Config bc = new Config();
+                bc.nowOverride = ts("2026-12-10T12:00:00");
+                List<Entry> in = new ArrayList<>();
+                Listing.Result lr = Listing.parse("{\"msg_id\":9,\"rval\":0,\"type\":\"event\",\"total\":2,\"param\":[{\"path\":\"/Event/20241210_0001_CAM_EVNT.MP4\",\"date\":\"2024-12-10\",\"time\":\"09:00:00\"},{\"path\":\"/Event/20261209_0004_CAM_EVNT.MP4\",\"date\":\"2026-12-09\",\"time\":\"18:15:00\"}]}", "Event", nul);
+                Listing.Result ln = Listing.parse("{\"msg_id\":9,\"rval\":0,\"type\":\"normal\",\"total\":1,\"param\":[{\"path\":\"/Normal/20261208_0001_CAM.MP4\",\"date\":\"2026-12-08\",\"time\":\"10:00:00\"}]}", "Normal", nul);
+                in.addAll(lr.entries); in.addAll(ln.entries);
+                List<Entry> off = SyncEngine.select(in, bc, bc.now(), null);
+                check("old event skipped without backfill", off.size() == 2 && off.stream().noneMatch(x -> x.name.startsWith("2024")), "" + off);
+                bc.eventBackfill = true;
+                List<Entry> on = SyncEngine.select(in, bc, bc.now(), null);
+                check("backfill takes old event, queued last", on.size() == 3 && on.get(2).name.startsWith("20241210")
+                        && on.get(0).name.startsWith("20261209") && on.get(1).category.equals("Normal"), "" + on);
+            }
             check("filename date fallback", Listing.parseNameDate("20261210_0017_CAM.MP4") == ts("2026-12-10T00:00:00"), "");
         }
 

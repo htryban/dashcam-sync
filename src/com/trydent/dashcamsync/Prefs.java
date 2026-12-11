@@ -20,6 +20,7 @@ final class Prefs {
             {"http_port", "HTTP port", "80"},
             {"days", "Days to sync", "7"},
             {"normal", "Download normal clips (true/false)", "true"},
+            {"event_backfill", "One-time: also pull event clips of any age (after the recent clips); switches itself off after a complete run (true/false)", "true"},
             {"max_gb", "Max GB per run (0 = unlimited)", "0"},
             {"drive_smarter", "Run Drive Smarter's background service (live alerts to the radar detector) while the car's Bluetooth is connected: started after the camera BLE step, force-stopped on disconnect (needs root; true/false)", "false"},
             {"max_mbps", "Download speed cap in MB/s, to leave Wi-Fi airtime for Android Auto (0 = unlimited)", "0"},
@@ -130,6 +131,7 @@ final class Prefs {
         cfg.destRoot = get(c, "dest").trim();
         cfg.keepAlive = flag(c, "keepalive");
         cfg.normalClips = flag(c, "normal");
+        cfg.eventBackfill = flag(c, "event_backfill");
         try {
             cfg.maxBytes = (long) (Double.parseDouble(get(c, "max_gb").trim()) * 1073741824.0);
             try { cfg.maxRateBytesPerSec = (long) (Double.parseDouble(get(c, "max_mbps").trim()) * 1048576.0); } catch (RuntimeException e) { cfg.maxRateBytesPerSec = 0; }

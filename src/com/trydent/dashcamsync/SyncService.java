@@ -254,6 +254,10 @@ public class SyncService extends Service {
             Summary s = e.run(probe);
             summary = new java.text.SimpleDateFormat("MM-dd HH:mm", Locale.US).format(new java.util.Date(t0)) + " " + s;
             success = !probe && "complete".equals(s.stopReason);
+            if (success && s.failed == 0 && cfg.eventBackfill) {
+                Prefs.set(this, "event_backfill", "false");
+                log.log("event backfill complete: from now on events follow the " + cfg.days + "-day window");
+            }
         } catch (LinkTestDone e) {
             summary = e.getMessage();
         } catch (InterruptedException e) {

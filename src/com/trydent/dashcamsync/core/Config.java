@@ -10,6 +10,8 @@ public class Config {
     public String destRoot = "/storage/emulated/0/Videos/Audi Escort M2";
     public boolean keepAlive = true;
     public boolean normalClips = true;
+    /** One-time backfill: take event clips of any age (queued after everything else). */
+    public boolean eventBackfill = false;
     /** 0 = unlimited. */
     public long maxBytes = 0;
     /** Download speed cap in bytes/s (0 = unlimited). */

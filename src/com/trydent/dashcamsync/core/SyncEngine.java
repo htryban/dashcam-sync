@@ -88,6 +88,9 @@ public final class SyncEngine {
             } else if (e.time > now + DAY) {
                 take = true;
                 why = "future date";
+            } else if (e.time < cutoff && cfg.eventBackfill && e.category.equals("Event")) {
+                take = true;
+                why = "event backfill";
             } else {
                 take = e.time >= cutoff;
                 why = take ? "in window" : "older than window";
@@ -96,8 +99,15 @@ public final class SyncEngine {
             if (log != null && (take || !e.category.equals("Normal"))) log.log("  " + (take ? "TAKE " : "skip ") + e.path + " (" + why + ")");
         }
         final long n = now;
+        final long cut = cutoff;
+        final boolean bf = cfg.eventBackfill;
+        class B { boolean is(Entry e) { return bf && e.category.equals("Event") && e.time >= 0 && e.time < cut; } }
+        final B bk = new B();
         Collections.sort(out, new Comparator<Entry>() {
             public int compare(Entry a, Entry b) {
+                // Backfill (old events) goes last: recent normal clips can be overwritten by loop recording, protected events can't.
+                boolean ba = bk.is(a), bb = bk.is(b);
+                if (ba != bb) return ba ? 1 : -1;
                 int c = Listing.catRank(a.category) - Listing.catRank(b.category);
                 if (c != 0) return c;
                 boolean sa = suspect(a, n), sb = suspect(b, n);
