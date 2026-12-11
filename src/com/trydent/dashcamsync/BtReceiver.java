@@ -32,12 +32,20 @@ public class BtReceiver extends BroadcastReceiver {
             long since = System.currentTimeMillis() - Prefs.lastSuccess(ctx);
             if (since < Prefs.DEBOUNCE_MS) {
                 log.log("trigger ignored: last successful sync finished " + since / 1000 + " s ago");
+                // No sync this time, so nothing contends for the camera's BLE: start Drive Smarter now.
+                if (DriveSmarter.enabled(ctx)) inBackground(() -> DriveSmarter.start(log));
                 return;
             }
             SyncService.start(ctx, false, "bluetooth " + name);
         } else if (BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(intent.getAction())) {
             log.log("BT disconnected: " + name);
             SyncService.stopFromOutside(ctx, "bt disconnect");
+            if (DriveSmarter.enabled(ctx)) inBackground(() -> DriveSmarter.stop(log));
         }
+    }
+
+    private void inBackground(Runnable r) {
+        PendingResult pr = goAsync();
+        new Thread(() -> { try { r.run(); } finally { pr.finish(); } }, "drivesmarter").start();
     }
 }

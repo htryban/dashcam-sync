@@ -21,7 +21,7 @@ final class Prefs {
             {"days", "Days to sync", "7"},
             {"normal", "Download normal clips (true/false)", "true"},
             {"max_gb", "Max GB per run (0 = unlimited)", "0"},
-            {"drive_smarter", "Start Drive Smarter's background service (radar detector + live alerts) on each sync, after the camera BLE step (needs root; true/false)", "false"},
+            {"drive_smarter", "Run Drive Smarter's background service (live alerts to the radar detector) while the car's Bluetooth is connected: started after the camera BLE step, force-stopped on disconnect (needs root; true/false)", "false"},
             {"max_mbps", "Download speed cap in MB/s, to leave Wi-Fi airtime for Android Auto (0 = unlimited)", "0"},
             {"dest", "Destination folder", "/storage/emulated/0/Videos/Audi Escort M2"},
             {"delay", "Initial delay before BLE/Wi-Fi (s)", "15"},

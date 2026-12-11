@@ -179,7 +179,7 @@ public class SyncService extends Service {
                     if (pw.isEmpty()) throw new IllegalStateException("LINKTEST needs the stored password setting (run a normal sync once or SET password)");
                 } else {
                     ssid = prepareCamera(ssid);
-                    if (!probe) launchDriveSmarter();
+                    if (!probe && stopRequest == null) launchDriveSmarter();
                     pw = Prefs.password(this);
                 }
                 linkIface = Prefs.get(this, "iface_name").trim();
@@ -282,7 +282,7 @@ public class SyncService extends Service {
             if (hs != null) {
                 try { hs.stop(); } catch (Throwable t) { log.log("hotspot stop failed: " + t); }
             }
-            if (!probe && !linkTest) launchDriveSmarter();
+            if (!probe && !linkTest && stopRequest == null) launchDriveSmarter(); // not after a BT-disconnect stop
             if (wfl.isHeld()) wfl.release();
             if (wl.isHeld()) wl.release();
         }
@@ -297,24 +297,12 @@ public class SyncService extends Service {
 
     private boolean dsLaunched;
 
-    /** Starts Drive Smarter's foreground service (not exported, so via su) once per run, if enabled. */
+    /** Starts Drive Smarter's background service once per run, if enabled. */
     private void launchDriveSmarter() {
-        if (dsLaunched || !Prefs.flag(this, "drive_smarter")) return;
+        if (dsLaunched || !DriveSmarter.enabled(this)) return;
         dsLaunched = true;
-        try {
-            Process p = new ProcessBuilder("su", "-c",
-                    "am start-foreground-service --user 0 -n " + DS_SERVICE + " -a ACTION_START")
-                    .redirectErrorStream(true).start();
-            p.getOutputStream().close();
-            String out = new String(p.getInputStream().readAllBytes()).trim().replace('\n', ' ');
-            int rc = p.waitFor();
-            log.log("Drive Smarter start: " + (rc == 0 && !out.contains("Error") ? "OK" : "FAILED (exit " + rc + ")") + (out.isEmpty() ? "" : " - " + out));
-        } catch (Throwable t) {
-            log.log("Drive Smarter start failed: " + t);
-        }
+        DriveSmarter.start(log);
     }
-
-    static final String DS_SERVICE = "com.cedarelectronics.smartsight/.service.DSForegroundService";
 
     /** Initial delay, then BLE provisioning (camera AP password, WIFI_MODE -> AP 5 GHz). Returns the SSID to use. */
     private String prepareCamera(String ssid) throws InterruptedException {
