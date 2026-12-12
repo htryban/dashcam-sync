@@ -41,7 +41,7 @@ final class DriveSmarter {
                 + "chroot " + root + " /usr/bin/sqlite3 /tmp/dashcamsync-dscheck/db \"select 'n=' || count(*) from dash_camera where upper(deviceAddress)=upper('" + addr + "');\"; "
                 + "else grep -q -F -i '" + addr + "' " + tmp + "/db " + tmp + "/db-wal 2>/dev/null && echo n=1 || echo n=0; fi; rm -rf " + tmp;
         try {
-            Process p = new ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start();
+            Process p = new ProcessBuilder("su", "-M", "-c", cmd) /* -M: global mount namespace; the app's own hides other apps' data */.redirectErrorStream(true).start();
             p.getOutputStream().close();
             String out = new String(p.getInputStream().readAllBytes()).trim();
             p.waitFor();
