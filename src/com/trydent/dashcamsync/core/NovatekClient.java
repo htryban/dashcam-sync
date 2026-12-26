@@ -8,7 +8,7 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 
-/** Novatek/hfs HTTP API on port 80: msg_id 1 (info), 9 (listing), 10 (file info). No Android dependencies. */
+/** Novatek/hfs HTTP API on port 80: msg_id 1 (info), 9 (listing), 10 (file info), 11 (delete), 13 (back to recording). No Android dependencies. */
 public final class NovatekClient {
     private final Config cfg;
     private final NetFactory net;
@@ -100,6 +100,34 @@ public final class NovatekClient {
             return f;
         } catch (IOException e) {
             log.log("msg_id=10 " + path + " failed: " + e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * msg_id=11: delete one file. param1 = listing folder (normal, event, Favorites, photo), param2 = camera path,
+     * as SmartSight's gallery sends it (s45.B -> g00.c -> ef1.f). Returns the reply body; null on 404.
+     */
+    public String delete(String folder, String path) throws IOException {
+        byte[] b = get("/?custom=1&msg_id=11&param1=" + URLEncoder.encode(folder, "UTF-8") + "&param2=" + URLEncoder.encode(path, "UTF-8"), 4096);
+        String s = b == null ? null : new String(b, StandardCharsets.UTF_8).trim();
+        log.log("msg_id=11 delete " + path + " -> " + s);
+        return s;
+    }
+
+    /**
+     * msg_id=13, no params: what SmartSight sends when the user leaves its Files tab for Live view
+     * (zz4.m: CameraMode FILES -> live view, vz4 -> s45.h0 -> g00.d). Believed to put the camera back into recording.
+     * Returns the reply body (null on 404); never throws.
+     */
+    public String resumeRecording() {
+        try {
+            byte[] b = get("/?custom=1&msg_id=13", 4096);
+            String s = b == null ? null : new String(b, StandardCharsets.UTF_8).trim();
+            log.log("msg_id=13 (resume recording) -> " + s);
+            return s;
+        } catch (IOException e) {
+            log.log("msg_id=13 failed: " + e.getMessage());
             return null;
         }
     }

@@ -14,17 +14,24 @@ final class Prefs {
             {"triggers", "Bluetooth trigger names (comma separated)", "RS5"},
             {"cam_ble", "Camera BLE address (empty = scan for the camera service)", ""},
             {"ble_provision", "Provision Wi-Fi password over BLE first (true/false)", "true"},
+            {"camera_tz", "Set the camera's time zone and daylight saving over BLE: phone (follow the phone's zone), off, or a GMT offset like -6:00", "phone"},
             {"ssid", "Camera Wi-Fi SSID (fallback if BLE can't be read)", ""},
             {"password", "Wi-Fi password to set on the camera (empty = generate one)", ""},
             {"host", "Camera host (not 192.168.42.x = test mode: no BLE, no Wi-Fi request)", "192.168.42.1"},
             {"http_port", "HTTP port", "80"},
-            {"days", "Days to sync", "7"},
+            {"backlog", "Work through older clips too (days window, event backfill, favorites/photos). Off: only clips from the last lookback_hours plus clips that finish while driving, newest first (true/false)", "false"},
+            {"lookback_hours", "Backlog off: also take clips recorded this many hours before the camera's newest clip", "12"},
+            {"days", "Days to sync (backlog on)", "7"},
             {"normal", "Download normal clips (true/false)", "true"},
             {"event_backfill", "One-time: also pull event clips of any age (after the recent clips); switches itself off after a complete run (true/false)", "true"},
+            {"camera_cleanup", "Temporary cleanup: delete files from the camera (not the phone) that are dated more than a day in the future or older than cleanup_days, without downloading them; switches itself off when none are left (true/false)", "false"},
+            {"cleanup_days", "camera_cleanup: delete camera files older than this many days", "30"},
+            {"record_guard", "Keep the camera recording: after listing send msg_id=13 and only download while the newest clip is confirmed growing (checked before each download); otherwise disconnect at once so the camera records (true/false)", "true"},
             {"max_gb", "Max GB per run (0 = unlimited)", "0"},
             {"drive_smarter", "Run Drive Smarter's background service (live alerts to the radar detector) while the car's Bluetooth is connected: started after the camera BLE step, force-stopped on disconnect (needs root; true/false)", "false"},
             {"max_mbps", "Download speed cap in MB/s, to leave Wi-Fi airtime for Android Auto (0 = unlimited)", "0"},
             {"dest", "Destination folder", "/storage/emulated/0/Videos/Audi Escort M2"},
+            {"hide_media", "Hide clips from the photo picker, gallery apps and recent files (puts a .nomedia file in the destination folder; clips stay visible in file managers) (true/false)", "true"},
             {"delay", "Initial delay before BLE/Wi-Fi (s)", "15"},
             {"keepalive", "TCP 3333 keepalive (true/false)", "true"},
             {"min_free_gb", "Stop below this much free space (GB)", "2"},
@@ -32,6 +39,8 @@ final class Prefs {
             {"aa_ssid", "Android Auto Wi-Fi SSID", ""},
             {"link", "Link mode: iface (root: second Wi-Fi interface wlan1 in the chroot, works beside Android Auto), ap (WifiNetworkSpecifier; not while AA is connected) or station (camera joins our hotspot; camera firmware refuses)", "iface"},
             {"iface_name", "link=iface: name of the extra Wi-Fi interface to create", "wlan1"},
+            {"probe_start", "Find new clips by probing predicted names instead of asking the camera for its clip list (the list request stops recording: a 1 s clip and a few seconds unrecorded each time); falls back to one list request when nothing is found (true/false)", "true"},
+            {"cam_band", "Camera Wi-Fi band: 5 (AP 5 GHz, shares the radio with Android Auto; slow when the car picks another channel) or 2.4 (AP 2.4 GHz, separate radio from Android Auto's 5 GHz; falls back to 5 for the drive if it fails)", "5"},
             {"iface_freq", "link=iface: scan_freq hint in MHz for the camera AP (empty = scan all)", "5180"},
             {"chroot", "link=iface: Debian chroot path on Android (holds iw, wpa_supplicant, ip)", "/data/local/debian"},
             {"lohs_su", "Fall back to su 'cmd wifi start-lohs' if the public hotspot API fails (true/false)", "true"},
@@ -128,10 +137,16 @@ final class Prefs {
         cfg.host = get(c, "host").trim();
         cfg.httpPort = intOf(c, "http_port", 80);
         cfg.days = intOf(c, "days", 7);
+        cfg.backlog = flag(c, "backlog");
+        cfg.lookbackMs = intOf(c, "lookback_hours", 12) * 3_600_000L;
         cfg.destRoot = get(c, "dest").trim();
         cfg.keepAlive = flag(c, "keepalive");
         cfg.normalClips = flag(c, "normal");
         cfg.eventBackfill = flag(c, "event_backfill");
+        cfg.cleanup = flag(c, "camera_cleanup");
+        cfg.recordGuard = flag(c, "record_guard");
+        cfg.probeStart = flag(c, "probe_start");
+        cfg.cleanupDays = intOf(c, "cleanup_days", 30);
         try {
             cfg.maxBytes = (long) (Double.parseDouble(get(c, "max_gb").trim()) * 1073741824.0);
             try { cfg.maxRateBytesPerSec = (long) (Double.parseDouble(get(c, "max_mbps").trim()) * 1048576.0); } catch (RuntimeException e) { cfg.maxRateBytesPerSec = 0; }

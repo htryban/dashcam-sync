@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothGatt;
 import android.bluetooth.BluetoothGattCallback;
 import android.bluetooth.BluetoothGattCharacteristic;
+import android.bluetooth.BluetoothGattDescriptor;
 import android.bluetooth.BluetoothGattService;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
@@ -16,6 +17,7 @@ import android.bluetooth.le.ScanSettings;
 import android.content.Context;
 import android.os.ParcelUuid;
 
+import com.trydent.dashcamsync.core.CamSettings;
 import com.trydent.dashcamsync.core.Logger;
 
 import java.nio.charset.StandardCharsets;
@@ -43,7 +45,22 @@ final class BleProvisioner {
     static final class Result {
         String ssid;
         boolean passwordWritten;
+        /** Clock setting now on the camera ("06/std"), when this session wrote or confirmed it. */
+        String clockApplied;
+        /** WIFI_MODE read back after this session's check/write (1 = AP 5 GHz, 2 = AP 2.4 GHz), or -1 if unread. */
+        int mode = -1;
     }
+
+    /** Wanted camera clock: zone code (CamSettings.zoneCode), daylight saving, and what was applied last time. */
+    static final class Clock {
+        int zone;
+        boolean dst;
+        String applied;
+        String key() { return String.format(Locale.ROOT, "%02X/%s", zone, dst ? "dst" : "std"); }
+    }
+
+    static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
+    private final java.util.List<byte[]> notes = new java.util.ArrayList<>();
 
     private final Context ctx;
     private final Logger log;
@@ -113,6 +130,23 @@ final class BleProvisioner {
         public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic c, byte[] value, int status) {
             synchronized (lk) {
                 opValue = value;
+                opStatus = status;
+                opDone = true;
+                lk.notifyAll();
+            }
+        }
+
+        @Override
+        public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c, byte[] value) {
+            synchronized (lk) {
+                notes.add(value);
+                lk.notifyAll();
+            }
+        }
+
+        @Override
+        public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor d, int status) {
+            synchronized (lk) {
                 opStatus = status;
                 opDone = true;
                 lk.notifyAll();
@@ -207,7 +241,9 @@ final class BleProvisioner {
 
     private boolean write(BluetoothGatt g, BluetoothGattCharacteristic c, byte[] v, String what, boolean secret, BooleanSupplier cancelled) {
         synchronized (lk) { opDone = false; }
-        int rc = g.writeCharacteristic(c, v, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        boolean noResp = (c.getProperties() & BluetoothGattCharacteristic.PROPERTY_WRITE) == 0
+                && (c.getProperties() & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0;
+        int rc = g.writeCharacteristic(c, v, noResp ? BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE : BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
         if (rc != 0) {
             log.log("BLE: write " + what + " not started rc=" + rc);
             return false;
@@ -376,7 +412,60 @@ final class BleProvisioner {
     }
 
     /** Returns null if the camera could not be reached over BLE (the caller carries on to the Wi-Fi join). */
+    /** Sends one settings frame and logs what the camera answers on RX within 2.5 s. */
+    private boolean send(BluetoothGatt g, BluetoothGattCharacteristic tx, byte[] frame, String what, BooleanSupplier cancelled) {
+        synchronized (lk) { notes.clear(); }
+        boolean ok = write(g, tx, frame, what, false, cancelled);
+        await(() -> !notes.isEmpty(), 2500, cancelled);
+        await(() -> false, 300, cancelled);  // an answer may come in several notifications
+        StringBuilder sb = new StringBuilder();
+        synchronized (lk) { for (byte[] n : notes) sb.append(sb.length() == 0 ? "" : " | ").append(CamSettings.hex(n)); }
+        log.log("BLE clock: " + what + " -> " + (sb.length() == 0 ? "no answer" : sb));
+        return ok;
+    }
+
+    /**
+     * Reads (and logs) automatic time, daylight saving and time zone, then sets zone and DST if they differ from what
+     * this app applied last time. Packets from SmartSight (CamSettings); first use on the M2 2026-12-15.
+     */
+    private String clockSync(BluetoothGatt g, Clock want, BooleanSupplier cancelled) {
+        if (want.key().equals(want.applied)) return want.key();  // nothing to do: no BLE traffic, no delay
+        BluetoothGattCharacteristic tx = findChar(g, UUID.fromString(CamSettings.TX)), rx = findChar(g, UUID.fromString(CamSettings.RX));
+        if (tx == null) {
+            log.log("BLE clock: settings characteristic missing; camera clock left as is");
+            return null;
+        }
+        if (rx != null) {
+            g.setCharacteristicNotification(rx, true);
+            BluetoothGattDescriptor d = rx.getDescriptor(CCCD);
+            if (d != null) {
+                synchronized (lk) { opDone = false; }
+                int rc = g.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                boolean done = rc == 0 && await(() -> opDone, 3000, cancelled);
+                log.log("BLE clock: notifications on RX " + (done ? "status=" + opStatus : "not confirmed rc=" + rc));
+            }
+        }
+        send(g, tx, CamSettings.read(CamSettings.AUTO_TIME), "read automatic time", cancelled);
+        send(g, tx, CamSettings.read(CamSettings.DST), "read daylight saving", cancelled);
+        send(g, tx, CamSettings.read(CamSettings.TIME_ZONE), "read time zone", cancelled);
+        boolean ok = send(g, tx, CamSettings.set(CamSettings.TIME_ZONE, want.zone), String.format(Locale.ROOT, "set time zone %02X", want.zone), cancelled);
+        ok &= send(g, tx, CamSettings.set(CamSettings.DST, want.dst ? 1 : 0), "set daylight saving " + (want.dst ? "on" : "off"), cancelled);
+        send(g, tx, CamSettings.read(CamSettings.DST), "read daylight saving (verify)", cancelled);
+        send(g, tx, CamSettings.read(CamSettings.TIME_ZONE), "read time zone (verify)", cancelled);
+        log.log("BLE clock: " + (ok ? "wrote zone/DST " + want.key() : "write failed; will retry next time"));
+        return ok ? want.key() : null;
+    }
+
     Result provision(String addr, String password, BooleanSupplier cancelled) {
+        return provision(addr, password, null, cancelled);
+    }
+
+    Result provision(String addr, String password, Clock clock, BooleanSupplier cancelled) {
+        return provision(addr, password, clock, 1, cancelled);
+    }
+
+    /** wantMode: AP band to leave the camera in, 1 = 5 GHz, 2 = 2.4 GHz (WIFI_MODE values). */
+    Result provision(String addr, String password, Clock clock, int wantMode, BooleanSupplier cancelled) {
         BluetoothGatt g = null;
         try {
             BluetoothAdapter ad = ctx.getSystemService(BluetoothManager.class).getAdapter();
@@ -415,10 +504,14 @@ final class BleProvisioner {
             if (statC != null) read(g, statC, "ACCESS_POINT_STATUS", cancelled);
             if (modeC != null) {
                 byte[] m = read(g, modeC, "WIFI_MODE", cancelled);
-                if (m != null && m.length > 0 && (m[0] == 0 || m[0] == 3)) {
-                    log.log("BLE: camera Wi-Fi is in STA/OFF mode (" + m[0] + "), switching to AP 5 GHz (1)");
-                    write(g, modeC, new byte[]{1}, "WIFI_MODE", false, cancelled);
-                    read(g, modeC, "WIFI_MODE (verify)", cancelled);
+                if (m != null && m.length > 0) r.mode = m[0];
+                if (m != null && m.length > 0 && m[0] != wantMode) {
+                    log.log("BLE: camera Wi-Fi mode " + m[0] + ", switching to " + (wantMode == 2 ? "AP 2.4 GHz (2)" : "AP 5 GHz (1)"));
+                    write(g, modeC, new byte[]{(byte) wantMode}, "WIFI_MODE=" + wantMode, false, cancelled);
+                    await(() -> false, 3000, cancelled);  // the AP restarts on the new band
+                    byte[] v = read(g, modeC, "WIFI_MODE (verify)", cancelled);
+                    if (v != null && v.length > 0) r.mode = v[0];
+                    log.log("BLE: camera Wi-Fi mode now " + r.mode + (r.mode == wantMode ? "" : " (the camera did not take " + wantMode + ")"));
                 }
             }
             if (pwC == null) {
@@ -426,6 +519,13 @@ final class BleProvisioner {
                 return r;
             }
             if (password.length() > 19) log.log("BLE: password longer than 19 chars: only the first 20-byte chunk is written, the camera may reject it");
+            if (clock != null) {
+                try {
+                    r.clockApplied = clockSync(g, clock, cancelled);
+                } catch (RuntimeException e) {
+                    log.log("BLE clock error (ignored): " + e);
+                }
+            }
             r.passwordWritten = write(g, pwC, encodePassword(password), "ACCESS_POINT_PASSWORD", true, cancelled);
             if (r.passwordWritten) {
                 await(() -> false, 1500, cancelled); // let the camera apply it

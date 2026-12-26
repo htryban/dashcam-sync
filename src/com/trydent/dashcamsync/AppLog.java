@@ -7,13 +7,13 @@ import com.trydent.dashcamsync.core.FileLogger;
 
 import java.io.File;
 
-/** App-wide log: filesDir/sync.log (1 MB, rotated once) mirrored to logcat tag DashcamSync. */
+/** App-wide log: filesDir/sync.log (5 MB, rotated once) mirrored to logcat tag DashcamSync. */
 final class AppLog extends FileLogger {
     static final String TAG = "DashcamSync";
     private static AppLog instance;
 
     private AppLog(File f) {
-        super(f, 1_000_000);
+        super(f, 5_000_000);
     }
 
     static synchronized AppLog get(Context ctx) {

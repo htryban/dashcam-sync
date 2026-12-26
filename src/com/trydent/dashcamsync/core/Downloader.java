@@ -28,6 +28,55 @@ public final class Downloader {
     private final Logger log;
     private volatile HttpURLConnection current;
     private volatile boolean aborted;
+    /** Set by pause(): the running fetch throws PausedException once; the .part is kept for a resume. */
+    private volatile boolean pauseReq;
+
+    public static final class PausedException extends IOException {
+        PausedException() { super("paused for a recording checkpoint"); }
+    }
+
+    /**
+     * Size of a camera file from a 1-byte range request (works in recording mode, where msg_id=10 answers 404).
+     * Returns -1 if the file isn't there (404) or the size can't be read.
+     */
+    /** probeSize result when the camera did not answer at all (vs -1: it answered, no such file). */
+    public static final long UNREACHABLE = -2;
+
+    /** Total size of path via a 1-byte range GET: -1 if the camera says it is not there, UNREACHABLE if it does not answer. */
+    public long probeSize(String path) {
+        try {
+            URL url = new URL("http://" + cfg.host + ":" + cfg.httpPort + enc(path));
+            HttpURLConnection c = net.openHttp(url);
+            try {
+                c.setConnectTimeout(Math.min(cfg.connectTimeoutMs, 5000));
+                c.setReadTimeout(Math.min(cfg.readTimeoutMs, 8000));
+                c.setInstanceFollowRedirects(false);
+                c.setRequestProperty("Range", "bytes=0-0");
+                int code = c.getResponseCode();
+                long n = -1;
+                if (code == 206) {
+                    Matcher m = CR.matcher(String.valueOf(c.getHeaderField("Content-Range")));
+                    if (m.find()) n = Long.parseLong(m.group(1));
+                } else if (code == 200) {
+                    n = c.getContentLengthLong();
+                }
+                log.log("size probe " + path + " -> " + code + (n >= 0 ? " " + n + " B" : ""));
+                return n;
+            } finally {
+                c.disconnect();
+            }
+        } catch (IOException e) {
+            log.log("size probe " + path + " failed: " + e.getMessage());
+            return UNREACHABLE;
+        }
+    }
+
+    /** Interrupts the current fetch (if any) so it can be resumed later from its .part. */
+    public void pause() {
+        pauseReq = true;
+        HttpURLConnection c = current;
+        if (c != null) c.disconnect();
+    }
     private final byte[] buf = new byte[1 << 20];
 
     public Downloader(Config cfg, NetFactory net, Logger log) {
@@ -56,6 +105,18 @@ public final class Downloader {
      * Returns the final size.
      */
     public long fetch(String path, File dest, long expected, long time, Counter counter) throws IOException {
+        pauseReq = false;
+        try {
+            return fetch0(path, dest, expected, time, counter);
+        } catch (PausedException x) {
+            throw x;
+        } catch (IOException x) {
+            if (pauseReq) { pauseReq = false; throw new PausedException(); }
+            throw x;
+        }
+    }
+
+    private long fetch0(String path, File dest, long expected, long time, Counter counter) throws IOException {
         File part = new File(dest.getPath() + ".part");
         File dir = dest.getParentFile();
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
@@ -66,6 +127,14 @@ public final class Downloader {
             off = 0;
         }
         URL url = new URL("http://" + cfg.host + ":" + cfg.httpPort + enc(path));
+        if (off > 0 && !samePrefix(url, part, off)) {
+            // After the SD card is cleared the camera numbers clips from _0001 again: a .part left from an old clip of
+            // the same name must not be resumed into the new one.
+            log.log("stale .part (another clip of the same name): starting " + dest.getName() + " over");
+            //noinspection ResultOfMethodCallIgnored
+            part.delete();
+            off = 0;
+        }
         for (int attempt = 0; attempt < 2; attempt++) {
             HttpURLConnection c = net.openHttp(url);
             current = c;
@@ -110,6 +179,7 @@ public final class Downloader {
                         fo.write(buf, 0, n);
                         counter.add(n);
                         if (aborted) throw new IOException("aborted");
+                        if (pauseReq) { pauseReq = false; throw new PausedException(); }
                         if (rate > 0) {
                             got += n;
                             long aheadMs = got * 1000L / rate - (System.nanoTime() - t0) / 1_000_000L;
@@ -129,11 +199,42 @@ public final class Downloader {
         throw new IOException("HTTP resume failed for " + path);
     }
 
+    /** True if the last bytes of the .part match the camera's file at the same offset (video data, unique per clip). */
+    private boolean samePrefix(URL url, File part, long off) {
+        int n = (int) Math.min(off, 64 * 1024);
+        try {
+            HttpURLConnection c = net.openHttp(url);
+            try {
+                c.setConnectTimeout(Math.min(cfg.connectTimeoutMs, 5000));
+                c.setReadTimeout(Math.min(cfg.readTimeoutMs, 8000));
+                c.setRequestProperty("Range", "bytes=" + (off - n) + "-" + (off - 1));
+                if (c.getResponseCode() != 206) return false;
+                byte[] remote = new byte[n];
+                try (InputStream in = c.getInputStream()) {
+                    int got = 0, r;
+                    while (got < n && (r = in.read(remote, got, n - got)) > 0) got += r;
+                    if (got < n) return false;
+                }
+                byte[] local = new byte[n];
+                try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(part, "r")) {
+                    f.seek(off - n);
+                    f.readFully(local);
+                }
+                return java.util.Arrays.equals(remote, local);
+            } finally {
+                c.disconnect();
+            }
+        } catch (IOException e) {
+            return true;  // can't tell (camera busy): resume as before; the size check at the end still applies
+        }
+    }
+
     private void finish(File part, File dest, long expected, long httpTotal, long time) throws IOException {
         long len = part.length();
         if (httpTotal >= 0 && len != httpTotal) throw new IOException("short download: " + len + " of " + httpTotal);
         if (expected >= 0 && len != expected) throw new IOException("size differs from msg_id=10: " + len + " vs " + expected);
-        Files.move(part.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        if (dest.exists()) throw new IOException("not overwriting " + dest);  // never replace footage already on the phone
+        Files.move(part.toPath(), dest.toPath());
         if (time > 0) //noinspection ResultOfMethodCallIgnored
             dest.setLastModified(time);
     }

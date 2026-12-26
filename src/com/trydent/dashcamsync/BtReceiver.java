@@ -30,7 +30,9 @@ public class BtReceiver extends BroadcastReceiver {
                 return;
             }
             long since = System.currentTimeMillis() - Prefs.lastSuccess(ctx);
-            if (since < Prefs.DEBOUNCE_MS) {
+            // Backlog off, every drive is new footage: a quick stop and restart (car test 2026-12-15 15:44 -> 15:45) must
+            // sync again. The debounce only made sense when each run worked through the backlog.
+            if (Prefs.flag(ctx, "backlog") && since < Prefs.DEBOUNCE_MS) {
                 log.log("trigger ignored: last successful sync finished " + since / 1000 + " s ago");
                 // No sync this time, so nothing contends for the camera's BLE: start Drive Smarter now.
                 if (DriveSmarter.enabled(ctx)) inBackground(() -> DriveSmarter.start(log));

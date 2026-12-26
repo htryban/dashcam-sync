@@ -12,6 +12,10 @@ public final class Entry {
     /** Position in the camera's listing (kept for ordering when dates are suspect). */
     public int index;
     public long size = -1;
+    /** Local file name (normally name; NAME_2.MP4 etc. when a different clip of the same name is already on the phone). */
+    public String localName;
+    /** time is an estimate (a live clip, no listing): the .map sidecar's last line corrects it. */
+    public boolean timeEstimated;
 
     public boolean isVideo() {
         return name.toUpperCase(java.util.Locale.ROOT).endsWith(".MP4");

@@ -32,6 +32,16 @@ public class HarnessTest {
         f.setLastModified(ts(when));
     }
 
+    static void copyTree(File from, File to) throws IOException {
+        if (from.isDirectory()) {
+            to.mkdirs();
+            for (String n : from.list()) copyTree(new File(from, n), new File(to, n));
+        } else {
+            Files.copy(from.toPath(), to.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            to.setLastModified(from.lastModified());
+        }
+    }
+
     static void deleteTree(File f) {
         File[] k = f.listFiles();
         if (k != null) for (File c : k) deleteTree(c);
@@ -137,6 +147,13 @@ public class HarnessTest {
         check("no stray .part files", !hasPart(r.out), "found .part");
     }
 
+    static void checkFilesSubset(Result r, String... rels) throws IOException {
+        for (String rel : rels) {
+            File f = new File(r.out, rel), src = new File(sd, rel);
+            check("content identical after pause/resume: " + rel, f.isFile() && Arrays.equals(Files.readAllBytes(f.toPath()), Files.readAllBytes(src.toPath())), "differs");
+        }
+    }
+
     static boolean hasPart(File d) {
         File[] k = d.listFiles();
         if (k == null) return false;
@@ -229,6 +246,7 @@ public class HarnessTest {
         new File(outD, "Event/20261209_0004_CAM_EVNT.MP4").setLastModified(new File(sd, "Event/20261209_0004_CAM_EVNT.MP4").lastModified());
         new File(outD, "Photo").mkdirs();
         Files.write(new File(outD, "Photo/20260202_0005_CAM_IMG.JPG").toPath(), new byte[1234]);
+        new File(outD, "Photo/20260202_0005_CAM_IMG.JPG").setLastModified(new File(sd, "Photo/20260202_0005_CAM_IMG.JPG").lastModified());  // same clip, broken copy
         r = runCase("D", false, outD, null);
         check("equal-size event skipped", r.sum.skipped == 1 && r.log.contains("skip (already have"), r.sum.toString());
         check("wrong-size photo re-downloaded", Arrays.equals(Files.readAllBytes(new File(outD, "Photo/20260202_0005_CAM_IMG.JPG").toPath()),
@@ -252,6 +270,275 @@ public class HarnessTest {
         System.out.println("== H: file GETs 404 -> 3 consecutive failures stop the run");
         r = runCase("H", false, null, null, "--http-404");
         check("stop reason 3 consecutive failures", r.sum.stopReason.equals("3 consecutive failures") && r.sum.failed == 3 && r.sum.downloaded == 0, r.sum.toString());
+
+        System.out.println("== L: camera_cleanup (camera SD is a copy)");
+        {
+            File realSd = sd;
+            File sdL = new File(scratch, "case-Lsd");
+            deleteTree(sdL);
+            copyTree(realSd, sdL);
+            sd = sdL;
+            String[] gone = {"Normal/20261231_0006_CAM.MP4", "Normal/20261231_0006_CAM.map", "Normal/20261231_0005_CAM.MP4",
+                    "Normal/20251231_0001_CAM.MP4", "Event/20241210_0001_CAM_EVNT.MP4", "Favorites/20240101_0001_CAM_FAV.MP4",
+                    "Photo/20260202_0005_CAM_IMG.JPG"};
+            String[] kept = {"Normal/20261210_0017_CAM.MP4", "Normal/20261210_0017_CAM.map", "Normal/20261209_0003_CAM.MP4",
+                    "Normal/20261204_0002_CAM.MP4", "Normal/20261202_0001_CAM.MP4", "Event/20261209_0004_CAM_EVNT.MP4"};
+            try {
+                Result p = runCase("L0", true, null, c -> c.cleanup = true);
+                check("probe: nothing deleted, 6 would-deletes logged", new File(sdL, gone[0]).isFile() && !p.mockLog.contains("msg_id=11")
+                        && p.log.split("would delete", -1).length - 1 == 6 && p.sum.futureLeft == 6, p.sum.toString());
+                Result j = runCase("L", false, null, c -> { c.cleanup = true; c.eventBackfill = true; });
+                boolean ok = true;
+                for (String g : gone) ok &= !new File(sdL, g).exists();
+                check("future + older-than-30-day files gone from camera, none downloaded", ok
+                        && !new File(j.out, "Normal/20261231_0006_CAM.MP4").exists() && !new File(j.out, "Event/20241210_0001_CAM_EVNT.MP4").exists()
+                        && !new File(j.out, "Photo").exists() && !new File(j.out, "Favorite").exists(), "camera or phone has a deleted file");
+                ok = true;
+                for (String k : kept) ok &= new File(sdL, k).isFile();
+                check("files dated within the last 30 days untouched", ok, "deleted too much");
+                check("summary: 6 deleted, 0 left, 4 downloaded, no failures", j.sum.deletedFuture == 6 && j.sum.futureLeft == 0
+                        && j.sum.downloaded == 4 && j.sum.failed == 0 && j.sum.stopReason.equals("complete"), j.sum.toString());
+                Result k = runCase("L2", false, j.out, c -> c.cleanup = true);
+                check("rerun: nothing left to delete", k.sum.futureLeft == 0 && k.sum.deletedFuture == 0 && !k.mockLog.contains("msg_id=11"), k.sum.toString());
+                copyTree(realSd, sdL);
+                Result n = runCase("L3", false, null, c -> c.cleanup = true, "--no-delete");
+                check("camera ignores delete -> 6 left, 0 deleted", n.sum.futureLeft == 6 && n.sum.deletedFuture == 0, n.sum.toString());
+            } finally {
+                sd = realSd;
+            }
+        }
+
+        System.out.println("== M: recording guard (msg_id=13; camera SD is a copy)");
+        {
+            File realSd = sd;
+            File sdM = new File(scratch, "case-Msd");
+            try {
+                deleteTree(sdM); copyTree(realSd, sdM); sd = sdM;
+                // Mock records 320 KB/s; --rec-roll-kb 256 closes a "full" clip every ~0.8 s; estClipBytes = 256 KB.
+                java.util.function.Consumer<Config> g = c -> { c.recordGuard = true; c.recordSlackMs = 600; c.recordVerifyMs = 1500;
+                    c.recordTickMs = 700; c.recordLivenessMs = 4000; c.liveFollowMs = 3000; c.estClipBytes = 256 * 1024; c.maxRateBytesPerSec = 1L << 20; };
+                Result m = runCase("M", false, null, g, "--rec-model", "--rec-roll-kb", "256");
+                check("verify checkpoint passes, then the live clip tracked by name (no more listings)", m.sum.recording != null && m.sum.recording.startsWith("recorded throughout")
+                        && m.sum.recordingChecks == 1 && m.sum.liveClips >= 3 && m.log.contains(" started): queued first") && m.sum.failed == 0, m.sum + " | " + m.sum.recording);
+                check("only the first listing + 1 verify listing of normal", m.mockLog.split("msg_id=9&param1=normal", -1).length - 1 == 2, "" + (m.mockLog.split("msg_id=9&param1=normal", -1).length - 1));
+                check("backlog downloaded and new clips queued first and downloaded", m.sum.downloaded >= 8 + m.sum.liveClips - 1 && m.log.contains("new clip(s) first")
+                        && m.sum.caughtUp && m.sum.stopReason.equals("complete"), m.sum.toString());
+                checkFilesSubset(m, "Normal/20261210_0017_CAM.MP4", "Normal/20261204_0002_CAM.MP4", "Event/20261209_0004_CAM_EVNT.MP4");
+                File lc = new File(m.out, "Normal/20261231_0008_CAM.MP4");
+                check("finished live clip downloaded whole (never while being written)", lc.isFile() && Arrays.equals(Files.readAllBytes(lc.toPath()),
+                        Files.readAllBytes(new File(sdM, "Normal/20261231_0008_CAM.MP4").toPath())), lc.length() + " B");
+
+                deleteTree(sdM); copyTree(realSd, sdM);
+                Result n = runCase("M2", false, null, g, "--rec-model", "--no-resume");
+                check("msg_id=13 ignored: GAP at the verify checkpoint, session ends", n.sum.stopReason.startsWith("camera did not record")
+                        && n.sum.recording.startsWith("GAP at checkpoint 1") && n.log.contains("new clips: none"), n.sum + " | " + n.sum.recording);
+
+                deleteTree(sdM); copyTree(realSd, sdM);
+                Result d = runCase("M3", false, null, g, "--rec-model", "--stop-on-download");
+                check("download stops recording: GAP at the verify checkpoint", d.sum.stopReason.startsWith("camera did not record")
+                        && d.sum.recording.startsWith("GAP at checkpoint 1"), d.sum + " | " + d.sum.recording);
+
+                deleteTree(sdM); copyTree(realSd, sdM);
+                Result st = runCase("M3c", false, null, c -> { g.accept(c); c.recordVerifyMs = 500; c.estClipBytes = 512 * 1024; }, "--rec-model", "--rec-stop-after", "3", "--rec-roll-kb", "512");
+                check("recording stops after verification: tracker sees the stall and ends the session", st.sum.stopReason.startsWith("camera did not record")
+                        && st.sum.recording != null && st.sum.recording.startsWith("STOPPED"), st.sum + " | " + st.sum.recording);
+
+                deleteTree(sdM); copyTree(realSd, sdM);
+                Result lv = runCase("M3d", false, null, c -> { g.accept(c); c.recordLivenessMs = 2000; }, "--rec-model");
+                check("no rollover: growth of the live clip keeps proving recording (no extra listings)", lv.sum.recordingChecks == 1 && lv.sum.liveTicks >= 2 && lv.log.contains("growing")
+                        && lv.sum.recording.startsWith("recorded throughout"), lv.sum + " | " + lv.sum.recording);
+
+                // Existing files skipped in recording mode via the range-probe size.
+                Result sk = runCase("M3e", false, m.out, g, "--rec-model", "--rec-roll-kb", "256");
+                check("rerun in recording mode skips what the phone has (size via 1-byte range GET)", sk.sum.skipped >= 8 && sk.log.contains("size probe"), sk.sum.toString());
+
+                deleteTree(sdM); copyTree(realSd, sdM);
+                Result bo = runCase("M6", false, null, c -> { g.accept(c); c.backlog = false; }, "--rec-model", "--rec-roll-kb", "256");
+                check("backlog off: only the recent clip (12 h before the newest) + live clips; older ones left", new File(bo.out, "Normal/20261210_0017_CAM.MP4").isFile()
+                        && !new File(bo.out, "Normal/20261209_0003_CAM.MP4").exists() && !new File(bo.out, "Normal/20261204_0002_CAM.MP4").exists()
+                        && !new File(bo.out, "Event").exists() && !new File(bo.out, "Favorite").exists() && !new File(bo.out, "Photo").exists()
+                        && bo.sum.liveClips >= 2 && bo.sum.downloaded >= 1 + bo.sum.liveClips - 1 && bo.log.contains("backlog off: 1 clip(s)"), bo.sum + " | " + bo.sum.recording);
+                {
+                    Config bc = new Config();
+                    bc.backlog = false;
+                    long now = ts("2026-12-10T12:00:00");
+                    List<Entry> in = new ArrayList<>();
+                    in.addAll(Listing.parse("{\"msg_id\":9,\"rval\":0,\"type\":\"normal\",\"total\":3,\"param\":[{\"path\":\"/Normal/20261210_0009_CAM.MP4\",\"date\":\"2026-12-10\",\"time\":\"12:58:00\"},{\"path\":\"/Normal/20261209_0003_CAM.MP4\",\"date\":\"2026-12-09\",\"time\":\"10:00:00\"},{\"path\":\"/Normal/20991231_0001_CAM.MP4\",\"date\":\"2099-12-31\",\"time\":\"10:00:00\"}]}", "Normal", m2 -> {}).entries);
+                    List<Entry> rs = SyncEngine.select(in, bc, now, null);
+                    check("backlog off: camera clock 1 h ahead still counts; far-future clip ignored", rs.size() == 1 && rs.get(0).name.equals("20261210_0009_CAM.MP4"), "" + rs);
+                }
+
+                // Live clips skip msg_id=10: their file time is worked out from when they appeared (camera clock 1 h ahead).
+                deleteTree(sdM); copyTree(realSd, sdM);
+                Result tm = runCase("M7", false, null, c -> { g.accept(c); c.backlog = false; c.recBytesPerSec = 327680; c.clipMs = 800; },
+                        "--rec-model", "--rec-roll-kb", "256", "--rec-real-time");
+                {
+                    int n7 = 0, bad7 = 0;
+                    StringBuilder why = new StringBuilder();
+                    File[] got = new File(tm.out, "Normal").listFiles();
+                    for (File f : got == null ? new File[0] : got) {
+                        File src = new File(sdM, "Normal/" + f.getName());
+                        if (!f.getName().endsWith(".MP4") || src.lastModified() < System.currentTimeMillis()) continue;  // only clips recorded this run
+                        n7++;
+                        long err = Math.abs(f.lastModified() - src.lastModified());
+                        if (err > 3000) { bad7++; why.append(' ').append(f.getName()).append(" off by ").append(err).append(" ms"); }
+                    }
+                    check("live clips get their recording time (camera clock), not midnight", n7 >= 2 && bad7 == 0 && tm.log.matches("(?s).*camera clock is \\+3(59\\d|60\\d) s.*"), n7 + " clips;" + why);
+                }
+
+                // The camera powers off before the car's Bluetooth drops: end at once, keep the .part, count as a normal end.
+                deleteTree(sdM); copyTree(realSd, sdM);
+                long t8 = System.nanoTime();
+                Result off = runCase("M8", false, null, c -> { g.accept(c); c.backlog = false; c.liveFollowMs = Long.MAX_VALUE; },
+                        "--rec-model", "--rec-roll-kb", "256", "--die-after", "4");
+                double s8 = (System.nanoTime() - t8) / 1e9;
+                check("camera powers off mid-download: session ends promptly with 'camera off', no retry loop", off.sum.stopReason.equals(SyncEngine.CAMERA_OFF)
+                        && s8 < 20 && off.sum.failed <= 1, off.sum + " in " + s8 + " s");
+
+                deleteTree(sdM); copyTree(realSd, sdM);
+                Result off2 = runCase("M8b", false, null, c -> { g.accept(c); c.backlog = false; c.liveFollowMs = Long.MAX_VALUE; c.maxRateBytesPerSec = 4L << 20; },
+                        "--rec-model", "--rec-roll-kb", "256", "--die-after", "9");
+                check("camera powers off while following live clips: 'camera off' after catching up (a normal end)", off2.sum.stopReason.equals(SyncEngine.CAMERA_OFF)
+                        && off2.sum.caughtUp && off2.log.contains("camera stopped answering"), off2.sum.toString());
+
+                // Clean slate: SD card wiped, so the camera names clips from _0001 again, clashing with old clips on the phone.
+                {
+                    File sdE = new File(scratch, "case-M10sd");
+                    deleteTree(sdE);
+                    new File(sdE, "Normal").mkdirs();
+                    File o10 = new File(scratch, "case-M10/out");
+                    deleteTree(o10);
+                    new File(o10, "Normal").mkdirs();
+                    File old1 = new File(o10, "Normal/20261210_0001_CAM.MP4");
+                    Files.write(old1.toPath(), "old clip from before the wipe".getBytes());
+                    old1.setLastModified(System.currentTimeMillis() - 3 * 3_600_000L);  // recorded hours before the wipe
+                    byte[] junk = new byte[300 * 1024];
+                    new java.util.Random(7).nextBytes(junk);
+                    Files.write(new File(o10, "Normal/20261210_0003_CAM.MP4.part").toPath(), junk);
+                    sd = sdE;
+                    Result cs = runCase("M10", false, o10, c -> { g.accept(c); c.backlog = false; c.liveFollowMs = 7000; }, "--rec-model", "--rec-roll-kb", "512", "--rec-real-time");
+                    sd = sdM;
+                    File new1 = new File(o10, "Normal/20261210_0001_CAM_2.MP4"), new2 = new File(o10, "Normal/20261210_0003_CAM.MP4");
+                    check("empty card: verify listing finds the first clip, tracking follows on", cs.sum.recording != null && cs.sum.recording.startsWith("recorded throughout")
+                            && cs.sum.liveClips >= 1, cs.sum + " | " + cs.sum.recording);
+                    check("name clash: old phone clip untouched, new one saved as _2", "old clip from before the wipe".equals(new String(Files.readAllBytes(old1.toPath())))
+                            && new1.isFile() && Arrays.equals(Files.readAllBytes(new1.toPath()), Files.readAllBytes(new File(sdE, "Normal/20261210_0001_CAM.MP4").toPath()))
+                            && cs.log.contains("name clash"), new1 + " " + new1.length());
+                    check("stale .part of an old clip not resumed into the new one", new2.isFile() && cs.log.contains("stale .part")
+                            && Arrays.equals(Files.readAllBytes(new2.toPath()), Files.readAllBytes(new File(sdE, "Normal/20261210_0003_CAM.MP4").toPath())), new2.length() + " B");
+                    File mp = new File(scratch, "case-M10/x.map");
+                    Files.write(mp.toPath(), "A,151226,182608,3855.6536,N,9437.5010,W,48.41,-0.01,0.05,1.54;\nA,151226,182907,3855.7754,N,9437.0078,W,9.33,0.07,0.08,1.86;\n".getBytes());
+                    check(".map end time = last line + 1 s", SyncEngine.mapEnd(mp) == ts("2026-12-15T18:29:08"), "" + SyncEngine.mapEnd(mp));
+                }
+
+                // Leftover .part files: deleted once a full copy exists or past 48 h; a recent unfinished one is kept.
+                {
+                    File o11 = new File(scratch, "case-M11/out");
+                    deleteTree(o11.getParentFile());
+                    new File(o11, "Normal").mkdirs();
+                    Files.write(new File(o11, "Normal/A_CAM.MP4").toPath(), new byte[20]);
+                    Files.write(new File(o11, "Normal/A_CAM.MP4.part").toPath(), new byte[10]);
+                    Files.write(new File(o11, "Normal/B_CAM.MP4.part").toPath(), new byte[10]);
+                    new File(o11, "Normal/B_CAM.MP4.part").setLastModified(System.currentTimeMillis() - 72 * 3_600_000L);
+                    Files.write(new File(o11, "Normal/C_CAM.MP4.part").toPath(), new byte[10]);
+                    Config tc = new Config();
+                    tc.destRoot = o11.getPath();
+                    int nt = SyncEngine.tidyParts(tc, System.currentTimeMillis(), null);
+                    check("tidy: .part next to a full copy and one past 48 h deleted, recent unfinished kept", nt == 2 && new File(o11, "Normal/A_CAM.MP4").isFile()
+                            && !new File(o11, "Normal/A_CAM.MP4.part").exists() && !new File(o11, "Normal/B_CAM.MP4.part").exists() && new File(o11, "Normal/C_CAM.MP4.part").exists(), "" + nt);
+                }
+                check("BLE settings frames match SmartSight's", CamSettings.hex(CamSettings.read(CamSettings.TIME_ZONE)).equals("AA5503000824002C00BB66")
+                        && CamSettings.hex(CamSettings.set(CamSettings.DST, 1)).equals("AA5505000A060001001100BB66")
+                        && CamSettings.hex(CamSettings.set(CamSettings.DST, 0)).equals("AA5505000A060000001000BB66")
+                        && CamSettings.hex(CamSettings.set(CamSettings.AUTO_TIME, 0)).equals("AA5505000A050000000F00BB66")
+                        && CamSettings.hex(CamSettings.set(0x16, 3)).equals("AA5505000A160003002300BB66"), CamSettings.hex(CamSettings.read(CamSettings.TIME_ZONE)));
+                check("zone codes: CST 06, EST 07, GMT 0D, +5:30 15", CamSettings.zoneCode(-360) == 6 && CamSettings.zoneCode(-300) == 7 && CamSettings.zoneCode(0) == 0x0D
+                        && CamSettings.zoneCode(330) == 0x15 && CamSettings.zoneCode(-120) == -1, "");
+
+                // Backlog off: the tail of the previous drive (after the newest clip on the phone) and unfinished downloads.
+                {
+                    File o9 = new File(scratch, "case-M9/out");
+                    deleteTree(o9.getParentFile());
+                    new File(o9, "Normal").mkdirs();
+                    Files.write(new File(o9, "Normal/20261210_0005_CAM.MP4").toPath(), new byte[10]);   // newest complete on the phone
+                    new File(o9, "Normal/20261210_0005_CAM.MP4").setLastModified(ts("2026-12-10T18:30:00"));
+                    Files.write(new File(o9, "Normal/20261210_0003_CAM.MP4.part").toPath(), new byte[10]);  // older, unfinished
+                    Files.write(new File(o9, "Normal/20261207_0001_CAM.MP4.part").toPath(), new byte[10]);  // unfinished but past 48 h
+                    Config bc = new Config();
+                    bc.backlog = false;
+                    bc.destRoot = o9.getPath();
+                    String[][] cam = {{"20261211_0001", "2026-12-11", "09:00:00"}, {"20261210_0007", "2026-12-10", "18:36:00"}, {"20261210_0006", "2026-12-10", "18:33:00"},
+                            {"20261210_0005", "2026-12-10", "18:30:00"}, {"20261210_0004", "2026-12-10", "18:27:00"}, {"20261210_0003", "2026-12-10", "08:00:00"},
+                            {"20261210_0002", "2026-12-10", "07:57:00"}, {"20261207_0001", "2026-12-07", "08:00:00"}};
+                    StringBuilder js = new StringBuilder("{\"msg_id\":9,\"rval\":0,\"type\":\"normal\",\"total\":8,\"param\":[");
+                    for (int q = 0; q < cam.length; q++) js.append(q == 0 ? "" : ",").append("{\"path\":\"/Normal/").append(cam[q][0]).append("_CAM.MP4\",\"date\":\"")
+                            .append(cam[q][1]).append("\",\"time\":\"").append(cam[q][2]).append("\"}");
+                    js.append("]}");
+                    List<Entry> rs = SyncEngine.select(Listing.parse(js.toString(), "Normal", m2 -> {}).entries, bc, ts("2026-12-11T08:05:00"), null);
+                    List<String> names = new ArrayList<>();
+                    for (Entry e : rs) names.add(e.name.substring(0, 13));
+                    check("backlog off, next morning: today + last night's tail after the newest on the phone + unfinished (not past 48 h)",
+                            names.equals(List.of("20261210_0003", "20261211_0001", "20261210_0007", "20261210_0006")), "" + names);  // partials first
+                }
+
+                deleteTree(sdM); copyTree(realSd, sdM);
+                Result o = runCase("M5", false, null, null, "--rec-model");
+                check("guard off: no msg_id=13, ends when the queue is done", !o.mockLog.contains("msg_id=13") && o.sum.recording == null && !o.sum.caughtUp, o.sum.toString());
+                check("nextNames", SyncEngine.nextNames("20261214_0010_CAM.MP4").equals(List.of("20261214_0011_CAM.MP4", "20261214_0012_CAM.MP4", "20261215_0001_CAM.MP4")), "" + SyncEngine.nextNames("20261214_0010_CAM.MP4"));
+            } finally {
+                sd = realSd;
+            }
+        }
+
+        System.out.println("== P: probe start (no listing; the camera keeps recording)");
+        {
+            File realSd = sd;
+            String day = new java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US).format(new java.util.Date());
+            File sdP = new File(scratch, "case-Psd");
+            deleteTree(sdP);
+            new File(sdP, "Normal").mkdirs();
+            java.util.Random rnd = new java.util.Random(11);
+            byte[][] clip = new byte[6][];
+            for (int i = 1; i <= 5; i++) {
+                clip[i] = new byte[200 * 1024];
+                rnd.nextBytes(clip[i]);
+                Files.write(new File(sdP, String.format("Normal/%s_%04d_CAM.MP4", day, i)).toPath(), clip[i]);
+            }
+            File oP = new File(scratch, "case-P/out");
+            deleteTree(oP);
+            new File(oP, "Normal").mkdirs();
+            Files.write(new File(oP, "Normal/" + day + "_0001_CAM.MP4").toPath(), clip[1]);
+            Files.write(new File(oP, "Normal/" + day + "_0003_CAM.MP4").toPath(), clip[3]);          // 0002 is a hole
+            Files.write(new File(oP, "Normal/" + day + "_0004_CAM.MP4.part").toPath(), Arrays.copyOf(clip[4], 90 * 1024));
+            sd = sdP;
+            try {
+                java.util.function.Consumer<Config> g = c -> { c.recordGuard = true; c.backlog = false; c.probeStart = true; c.nowOverride = 0; c.recordSlackMs = 600;
+                    c.recordVerifyMs = 1500; c.recordTickMs = 700; c.recordLivenessMs = 4000; c.liveFollowMs = 3000; c.estClipBytes = 256 * 1024;
+                    c.maxRateBytesPerSec = 1L << 20; };
+                Result p = runCase("P", false, oP, g, "--rec-model", "--rec-at-boot", "--rec-roll-kb", "256");
+                int lists = p.mockLog.split("msg_id=9", -1).length - 1;
+                check("probe start: no listing at all, camera recorded throughout", lists == 0 && p.sum.recording != null
+                        && p.sum.recording.startsWith("recorded throughout") && p.log.contains("probe start: from " + day + "_0004"), lists + " listings | " + p.sum + " | " + p.sum.recording);
+                check("probe start: no msg_id=13 needed", !p.mockLog.contains("msg_id=13"), "");
+                boolean same = true;
+                for (int i = 2; i <= 5; i++) {
+                    File f = new File(oP, String.format("Normal/%s_%04d_CAM.MP4", day, i));
+                    same &= f.isFile() && Arrays.equals(Files.readAllBytes(f.toPath()), clip[i]);
+                }
+                check("hole 0002, partial 0004 (resumed) and new 0005 downloaded whole", same && p.log.contains("resume from 92160")
+                        && p.log.contains("hole: /Normal/" + day + "_0002"), p.sum.toString());
+                check("partial queued first", p.log.indexOf("FILE 1/") >= 0 && p.log.substring(p.log.indexOf("FILE 1/")).startsWith("FILE 1/" ) && p.log.matches("(?s).*FILE 1/\\d+ " + day + "_0004.*"), "");
+                check("live clips after the boot clip tracked and downloaded", p.sum.liveClips >= 2 && p.log.contains(" started): queued first") && p.sum.failed == 0, p.sum.toString());
+
+                // Nothing on the phone to start from: falls back to the listing.
+                File oQ = new File(scratch, "case-P2/out");
+                deleteTree(oQ);
+                Result q = runCase("P2", false, oQ, g, "--rec-model", "--rec-at-boot", "--rec-roll-kb", "256");
+                check("probe start with an empty phone folder falls back to one listing", q.log.contains("listing instead") && q.mockLog.contains("msg_id=9"), q.sum.toString());
+            } finally {
+                sd = realSd;
+            }
+        }
 
         System.out.println("== I: keepalive reconnects after the camera drops the connection");
         {

@@ -167,6 +167,8 @@ public class SyncService extends Service {
         boolean linkTestOk = false;
         try {
             Config cfg = Prefs.config(this);
+            MediaHide.apply(this);
+            final boolean scanClips = !MediaHide.enabled(this);
             NetFactory nf;
             if (Prefs.testMode(cfg)) {
                 log.log("test mode (host " + cfg.host + "): skipping Wi-Fi request, using the default network");
@@ -178,6 +180,7 @@ public class SyncService extends Service {
                     pw = Prefs.get(this, "password").trim();
                     if (pw.isEmpty()) throw new IllegalStateException("LINKTEST needs the stored password setting (run a normal sync once or SET password)");
                 } else {
+                    band24 = "2.4".equals(Prefs.get(this, "cam_band").trim());
                     ssid = prepareCamera(ssid);
                     if (!probe && stopRequest == null) {
                         if (DriveSmarter.enabled(this) && DriveSmarter.knowsCamera(log, Prefs.get(this, "cam_ble"), Prefs.get(this, "chroot")))
@@ -192,7 +195,19 @@ public class SyncService extends Service {
                 WifiJoiner.logPrimary(this, log, "before link up");
                 linkTouched = true; // finally{} always runs helper down from here on
                 status("Bringing up " + linkIface + " (root)");
-                bringUpIface(rootLink, cfg, ssid, pw, linkIface, Prefs.get(this, "iface_freq").trim());
+                try {
+                    bringUpIface(rootLink, cfg, ssid, pw, linkIface, linkFreq());
+                } catch (IllegalStateException e) {
+                    if (!band24 || linkTest || stopRequest != null || RootLink.SU_DENIED.equals(e.getMessage())) throw e;
+                    // 2.4 GHz didn't work: put the camera back on 5 GHz and carry on, so the drive still syncs.
+                    log.log("cam_band=2.4 link failed (" + e.getMessage() + "); falling back to 5 GHz for this run");
+                    try { rootLink.down(linkIface); } catch (RuntimeException ignored) {}
+                    band24 = false;
+                    BleProvisioner.Result br = new BleProvisioner(this, log).provision(Prefs.get(this, "cam_ble"), pw, null, 1, () -> stopRequest != null);
+                    if (br != null) camMode = br.mode;
+                    if (stopRequest != null) throw new InterruptedException("stopped: " + stopRequest);
+                    bringUpIface(rootLink, cfg, ssid, pw, linkIface, linkFreq());
+                }
                 nf = new PlainNetFactory();
                 if (linkTest) {
                     log.log("LINKTEST: camera reachable via " + linkIface + " OK");
@@ -247,16 +262,21 @@ public class SyncService extends Service {
                 throw new LinkTestDone(summary);
             }
             status(probe ? "Probing camera" : "Connecting to camera");
-            SyncEngine e = new SyncEngine(cfg, nf, log, this::progress, f ->
-                    MediaScannerConnection.scanFile(this, new String[]{f.getPath()}, null, null));
+            SyncEngine e = new SyncEngine(cfg, nf, log, this::progress, f -> {
+                if (scanClips) MediaScannerConnection.scanFile(this, new String[]{f.getPath()}, null, null);
+            });
             engine = e;
             if (stopRequest != null) e.stop(stopRequest);
             Summary s = e.run(probe);
             summary = new java.text.SimpleDateFormat("MM-dd HH:mm", Locale.US).format(new java.util.Date(t0)) + " " + s;
-            success = !probe && "complete".equals(s.stopReason);
+            success = !probe && ("complete".equals(s.stopReason) || (s.caughtUp && (s.stopReason.startsWith("bt disconnect") || s.stopReason.equals(com.trydent.dashcamsync.core.SyncEngine.CAMERA_OFF))));
             if (success && s.failed == 0 && cfg.eventBackfill) {
                 Prefs.set(this, "event_backfill", "false");
                 log.log("event backfill complete: from now on events follow the " + cfg.days + "-day window");
+            }
+            if (!probe && cfg.cleanup && s.futureLeft == 0) {
+                Prefs.set(this, "camera_cleanup", "false");
+                log.log("camera_cleanup done: nothing future-dated or older than " + cfg.cleanupDays + " days left on the camera; switched off");
             }
         } catch (LinkTestDone e) {
             summary = e.getMessage();
@@ -313,6 +333,58 @@ public class SyncService extends Service {
     }
 
     /** Initial delay, then BLE provisioning (camera AP password, WIFI_MODE -> AP 5 GHz). Returns the SSID to use. */
+    /** camera_tz: phone (the phone's zone and current DST), off, or a GMT offset such as -6:00 (DST then follows the phone). */
+    private BleProvisioner.Clock wantedClock() {
+        String v = Prefs.get(this, "camera_tz").trim();
+        if (v.isEmpty() || v.equalsIgnoreCase("off") || v.equalsIgnoreCase("false")) return null;
+        java.util.TimeZone tz = java.util.TimeZone.getDefault();
+        int mins = tz.getRawOffset() / 60_000;
+        if (!v.equalsIgnoreCase("phone")) {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("^([+-]?)(\\d{1,2})(?::(\\d{2}))?$").matcher(v);
+            if (!m.matches()) {
+                log.log("camera_tz \"" + v + "\" not understood (phone, off or e.g. -6:00); camera clock left as is");
+                return null;
+            }
+            mins = (Integer.parseInt(m.group(2)) * 60 + (m.group(3) == null ? 0 : Integer.parseInt(m.group(3)))) * ("-".equals(m.group(1)) ? -1 : 1);
+        }
+        int code = com.trydent.dashcamsync.core.CamSettings.zoneCode(mins);
+        if (code < 0) {
+            log.log("camera_tz: the camera has no zone for GMT" + mins / 60.0 + " h; camera clock left as is");
+            return null;
+        }
+        BleProvisioner.Clock c = new BleProvisioner.Clock();
+        c.zone = code;
+        c.dst = tz.inDaylightTime(new java.util.Date());
+        c.applied = Prefs.sp(this).getString("camera_clock_applied", "");
+        log.log(String.format(Locale.US, "camera clock wanted: GMT%+.1f h (zone %02X), daylight saving %s (phone %s)", mins / 60.0, code, c.dst ? "on" : "off", tz.getID()));
+        return c;
+    }
+
+    /** cam_band=2.4 for this run (cleared for the rest of the run after a fallback to 5 GHz). */
+    private boolean band24;
+    /** WIFI_MODE the camera reported over BLE this run (-1 unknown). */
+    private int camMode = -1;
+
+    /** scan_freq hint: iface_freq on 5 GHz, any channel on 2.4 GHz (the camera picks its own 2.4 GHz channel). */
+    private String linkFreq() {
+        return band24 ? "" : Prefs.get(this, "iface_freq").trim();
+    }
+
+    /** Logs the camera link and Android Auto frequencies so slow runs can be matched to channel clashes. */
+    @SuppressWarnings("deprecation")
+    private void logBands(RootLink.Result ur) {
+        int cam = -1, aa = -1;
+        try { cam = Integer.parseInt(ur.last.kv.get("freq")); } catch (RuntimeException ignored) {}
+        try { aa = getSystemService(android.net.wifi.WifiManager.class).getConnectionInfo().getFrequency(); } catch (RuntimeException ignored) {}
+        String how;
+        if (cam <= 0 || aa <= 0) how = "unknown";
+        else if (cam == aa) how = "same channel";
+        else if ((cam < 3000) != (aa < 3000)) how = "different bands: separate radios (DBS)";
+        else how = "different channels on one band: the radio time-shares, expect about half speed";
+        log.log("BANDS: camera " + cam + " MHz, Android Auto " + aa + " MHz -> " + how);
+        if (band24 && cam >= 5000) log.log("BANDS: cam_band=2.4 but the camera is on " + cam + " MHz (WIFI_MODE " + camMode + "): firmware ignored the 2.4 GHz mode");
+    }
+
     private String prepareCamera(String ssid) throws InterruptedException {
         int delay = parseIntSafe(Prefs.get(this, "delay"));
         status("Waiting " + delay + " s for the camera to boot");
@@ -322,7 +394,12 @@ public class SyncService extends Service {
         if (Prefs.flag(this, "ble_provision")) {
             status("Setting camera Wi-Fi password over BLE");
             long tb = System.currentTimeMillis();
-            BleProvisioner.Result br = new BleProvisioner(this, log).provision(Prefs.get(this, "cam_ble"), Prefs.password(this), () -> stopRequest != null);
+            BleProvisioner.Clock clock = wantedClock();
+            int want = band24 ? 2 : 1;
+            log.log("camera band wanted: " + (band24 ? "2.4 GHz (WIFI_MODE 2)" : "5 GHz (WIFI_MODE 1)"));
+            BleProvisioner.Result br = new BleProvisioner(this, log).provision(Prefs.get(this, "cam_ble"), Prefs.password(this), clock, want, () -> stopRequest != null);
+            if (br != null) camMode = br.mode;
+            if (br != null && br.clockApplied != null) Prefs.sp(this).edit().putString("camera_clock_applied", br.clockApplied).apply();
             log.log(String.format(Locale.US, "BLE provisioning %s after %.1f s", br != null && br.passwordWritten ? "OK" : "did not complete; continuing to the Wi-Fi join anyway",
                     (System.currentTimeMillis() - tb) / 1000.0));
             if (br != null && br.ssid != null) ssid = br.ssid;
@@ -341,6 +418,7 @@ public class SyncService extends Service {
         RootLink.Result ur = rl.up(ssid, pw, iface, freq, 45_000);
         if (!ur.ok()) throw new IllegalStateException("link up failed: " + ur.failure());
         log.log(String.format(Locale.US, "helper up OK after %.1f s: %s", (System.currentTimeMillis() - t0) / 1000.0, ur.last));
+        logBands(ur);
         Config probe = new Config();
         probe.host = cfg.host;
         probe.httpPort = cfg.httpPort;

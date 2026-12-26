@@ -66,13 +66,23 @@ public final class RootLink {
     }
 
     private Result helper(String args, String stdin, long timeoutMs) {
-        String cmd = "chroot " + M2Link.shellQuote(chroot) + " /bin/sh " + M2Link.DIR_IN_CHROOT + "/" + M2Link.SCRIPT_NAME + " " + args;
-        return run(cmd, stdin, timeoutMs, true);
+        return run(commandFor(args), stdin, timeoutMs, true);
+    }
+
+    /**
+     * Mounts /proc, /sys, /dev and /dev/pts inside the chroot when they are missing (after a reboot nothing mounts
+     * them until the Debian chroot is first entered). Same idempotent steps as the debian-chroot module's mount_all;
+     * stays quiet and never fails the command, so m2link.sh's own check still reports a real problem.
+     */
+    String mountPrefix() {
+        String d = M2Link.shellQuote(chroot);
+        return "D=" + d + "; m() { grep -q \" $D/$1 \" /proc/mounts || mount $2 \"$D/$1\" 2>/dev/null; }; "
+                + "m proc '-t proc proc'; m sys '-t sysfs sysfs'; m dev '-o bind /dev'; m dev/pts '-o bind /dev/pts'; ";
     }
 
     /** The exact argument that goes after "su -c" for the given helper command (for logging/tests). */
     public String commandFor(String args) {
-        return "chroot " + M2Link.shellQuote(chroot) + " /bin/sh " + M2Link.DIR_IN_CHROOT + "/" + M2Link.SCRIPT_NAME + " " + args;
+        return mountPrefix() + "chroot " + M2Link.shellQuote(chroot) + " /bin/sh " + M2Link.DIR_IN_CHROOT + "/" + M2Link.SCRIPT_NAME + " " + args;
     }
 
     private Result run(String cmd, String stdin, long timeoutMs, boolean helper) {

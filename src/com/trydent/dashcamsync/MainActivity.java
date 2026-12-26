@@ -101,11 +101,13 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refresh();
+        MediaHide.applyAsync(this);
     }
 
     @Override
     protected void onPause() {
         save();
+        MediaHide.applyAsync(this);
         super.onPause();
     }
 }
