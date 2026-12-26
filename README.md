@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="128" alt="Dashcam Sync icon">
+
 # Dashcam Sync
 
 When the car's Bluetooth connects, Dashcam Sync sets the Escort M2's Wi-Fi password over BLE, joins its Wi-Fi
@@ -52,7 +54,7 @@ Dashcam Sync is free software: you can redistribute it and/or modify it under th
 [GNU General Public License, version 3](LICENSE). Anyone who shares this app or a version of it
 must share its full source under the same license.
 
-### Name
+### Name and icon
 
-The license covers the code, not the Dashcam Sync name. If you publish a modified version, give it a
-different name and application ID so it isn't mistaken for this app.
+The license covers the code, not the Dashcam Sync name or icon. If you publish a modified version, give it a
+different name, icon and application ID so it isn't mistaken for this app.
