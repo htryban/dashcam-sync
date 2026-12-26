@@ -17,7 +17,8 @@ if [ ! -f "$KEYSTORE" ]; then
     keytool -genkeypair -keystore "$KEYSTORE" -storepass android -keypass android -alias key \
         -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Dashcam Sync" >/dev/null 2>&1
 fi
-aapt2 link -I "$AAPT_JAR" --manifest AndroidManifest.xml -o "$OUT/app.apk"
+aapt2 compile --dir res -o "$OUT/app-res.zip"
+aapt2 link -I "$AAPT_JAR" --manifest AndroidManifest.xml -o "$OUT/app.apk" "$OUT/app-res.zip"
 javac -nowarn -encoding UTF-8 -Xlint:-options --release 17 -cp "$ANDROID_JAR" -d "$OUT/classes" $(find src -name '*.java')
 java -cp "$D8_JAR" com.android.tools.r8.D8 --release --min-api 33 --lib "$ANDROID_JAR" \
     --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
