@@ -12,7 +12,7 @@ public class HarnessTest {
     static int pass, fail;
     static File scratch, sd;
     static String mockPy;
-    static int portBase = 17000;
+    static int portBase = Integer.getInteger("ports", 17000);
 
     static long ts(String s) {
         return LocalDateTime.parse(s).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
@@ -173,6 +173,19 @@ public class HarnessTest {
         scratch = new File(a[1]);
         sd = new File(scratch, "sd");
         makeSd();
+        // Parts run side by side in separate JVMs (own scratch dir and ports); "all" runs everything in one.
+        String part = a.length > 2 ? a[2] : "all";
+        if (!part.equals("all") && !part.equals("main")) {
+            switch (part) {
+                case "guard": portBase += 1000; guardTests(); break;
+                case "guard2": portBase += 2000; guardTests2(); break;
+                case "probe": portBase += 3000; probeTests(); break;
+                default: throw new IllegalArgumentException("unknown part " + part);
+            }
+            System.out.println("\nRESULT: " + pass + " passed, " + fail + " failed");
+            System.exit(fail == 0 ? 0 : 1);
+        }
+        pauseRaceTests();
 
         System.out.println("== Listing parser (capture-style bodies)");
         {
@@ -308,6 +321,98 @@ public class HarnessTest {
             }
         }
 
+        if (part.equals("all")) { guardTests(); guardTests2(); }
+
+        if (part.equals("all")) probeTests();
+
+        System.out.println("== I: keepalive reconnects after the camera drops the connection");
+        {
+            int base = portBase; portBase += 10;
+            File mlog = new File(scratch, "case-I.mock.log");
+            Process mock = startMock(mlog, base, "--ka-drop-after", "3");
+            try {
+                KeepAlive ka = new KeepAlive(new PlainNetFactory(), m -> {}, "127.0.0.1", base + 1, 100);
+                ka.start();
+                Thread.sleep(2000);
+                ka.close();
+                String ml = new String(Files.readAllBytes(mlog.toPath()));
+                check("reconnected at least twice (>=3 connections)", ka.connects >= 3 && ml.contains("connection #3"), "connects=" + ka.connects);
+                check("sent many messages and drained replies", ka.sends >= 8 && ka.replyBytes >= 15, "sends=" + ka.sends + " reply=" + ka.replyBytes);
+            } finally { mock.destroy(); mock.waitFor(); }
+        }
+
+        System.out.println("== J: low-storage guard");
+        r = runCase("J", false, null, c -> c.minFreeBytes = Long.MAX_VALUE);
+        check("stops with low-storage reason", r.sum.stopReason.startsWith("low storage") && r.sum.downloaded == 0, r.sum.toString());
+
+        System.out.println("== K: subnet scan finds the mock camera on 127.0.0.0/24");
+        {
+            int base = portBase; portBase += 10;
+            File mlog = new File(scratch, "case-K.mock.log");
+            Process mock = startMock(mlog, base);
+            try {
+                List<String> lines = new ArrayList<>();
+                SubnetScanner sc = new SubnetScanner(lines::add, 32, 300);
+                String ip = sc.find("127.0.0", base, Collections.<String>emptyList(), 15000, 1000, () -> false);
+                check("finds 127.0.0.1", "127.0.0.1".equals(ip), "" + ip + " " + lines);
+                String none = sc.scanOnce("127.0.0", base, List.of("127.0.0.1"), () -> false);
+                check("skips our own IP", none == null, "" + none);
+                String wrong = sc.scanOnce("127.0.0", base + 5, null, () -> false);
+                check("nothing on a closed port", wrong == null, "" + wrong);
+                check("prefixOf", "192.168.43".equals(SubnetScanner.prefixOf("192.168.43.1")), "");
+            } finally { mock.destroy(); mock.waitFor(); }
+        }
+
+
+        System.out.println("\n== Root helper (link=iface): status parsing, script syntax, installer");
+        {
+            M2Link.Status ok = M2Link.parse("M2LINK OK iface=wlan1 phy=phy1 freq=5180 ip=192.168.42.2 assoc_s=7");
+            check("parse OK + key=values", ok != null && ok.kind == M2Link.Kind.OK && "5180".equals(ok.kv.get("freq")) && "wlan1".equals(ok.kv.get("iface")), "" + ok);
+            M2Link.Status f = M2Link.parse("M2LINK FAIL assoc_timeout wpa_state=SCANNING after 20s");
+            check("parse FAIL reason/detail", f != null && f.kind == M2Link.Kind.FAIL && f.reason.equals("assoc_timeout") && f.detail.startsWith("wpa_state=SCANNING"), "" + f);
+            M2Link.Status f2 = M2Link.parse("  M2LINK FAIL chroot_not_mounted");
+            check("parse FAIL without detail", f2 != null && f2.reason.equals("chroot_not_mounted") && f2.detail.isEmpty(), "" + f2);
+            check("parse DOWN / INFO / LOG", M2Link.parse("M2LINK DOWN OK").kind == M2Link.Kind.DOWN && M2Link.parse("M2LINK INFO rule pref 9000 removed").kind == M2Link.Kind.INFO
+                    && M2Link.parse("M2LINK LOG wlan1: CTRL-EVENT").kind == M2Link.Kind.LOG, "");
+            check("non-M2LINK lines ignored", M2Link.parse("su: permission denied") == null && M2Link.parse(null) == null && M2Link.parse("XM2LINK OK") == null, "");
+            check("shellQuote", M2Link.shellQuote("a'b c").equals("'a'\\''b c'"), M2Link.shellQuote("a'b c"));
+            File sh = new File(scratch, "m2link.sh");
+            Files.write(sh.toPath(), M2Link.SCRIPT.getBytes("UTF-8"));
+            Process p = new ProcessBuilder("sh", "-n", sh.getPath()).redirectErrorStream(true).start();
+            String out = new String(p.getInputStream().readAllBytes());
+            check("script passes sh -n", p.waitFor() == 0, out);
+            File fakeChroot = new File(scratch, "fakechroot");
+            deleteTree(fakeChroot);
+            RootLink rl = new RootLink(m -> System.out.println("    log: " + m), fakeChroot.getPath());
+            rl.suPrefix = new String[]{"sh", "-c"};
+            RootLink.Result ir = rl.install();
+            File inst = new File(fakeChroot, "var/lib/dashcamsync/m2link.sh");
+            check("install writes the script (exit 0)", ir.exit == 0 && !ir.suFailed && inst.isFile() && new String(Files.readAllBytes(inst.toPath()), "UTF-8").equals(M2Link.SCRIPT), "exit " + ir.exit);
+            check("script mode 700", Files.getPosixFilePermissions(inst.toPath()).equals(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")), "");
+            RootLink missing = new RootLink(m -> {}, fakeChroot.getPath());
+            missing.suPrefix = new String[]{"/nonexistent/su", "-c"};
+            check("missing su -> suFailed", missing.install().suFailed, "");
+            File fakeSu = new File(scratch, "fakesu.sh");
+            Files.write(fakeSu.toPath(), "#!/bin/sh\necho 'su: Permission denied' >&2\nexit 1\n".getBytes());
+            fakeSu.setExecutable(true);
+            RootLink denied = new RootLink(m -> {}, fakeChroot.getPath());
+            denied.suPrefix = new String[]{fakeSu.getPath(), "-c"};
+            RootLink.Result dr = denied.install();
+            check("denied su -> suFailed + clear message", dr.suFailed && dr.failure().equals(RootLink.SU_DENIED), dr.failure());
+            File fakeHelper = new File(scratch, "fakehelper.sh");
+            Files.write(fakeHelper.toPath(), "#!/bin/sh\ncat >/dev/null\necho 'M2LINK INFO hello'\necho 'M2LINK FAIL assoc_timeout wpa_state=SCANNING'\nexit 1\n".getBytes());
+            fakeHelper.setExecutable(true);
+            RootLink fh = new RootLink(m -> {}, fakeChroot.getPath());
+            fh.suPrefix = new String[]{fakeHelper.getPath(), "-c"};
+            RootLink.Result ur = fh.up("M2-X", "secretpw1", "wlan1", "5180", 5000);
+            check("helper FAIL surfaces reason", !ur.ok() && !ur.suFailed && ur.failure().startsWith("assoc_timeout"), ur.failure());
+        }
+
+        System.out.println("\nRESULT: " + pass + " passed, " + fail + " failed");
+        System.exit(fail == 0 ? 0 : 1);
+    }
+
+    static void guardTests() throws Exception {
         System.out.println("== M: recording guard (msg_id=13; camera SD is a copy)");
         {
             File realSd = sd;
@@ -351,7 +456,22 @@ public class HarnessTest {
                 // Existing files skipped in recording mode via the range-probe size.
                 Result sk = runCase("M3e", false, m.out, g, "--rec-model", "--rec-roll-kb", "256");
                 check("rerun in recording mode skips what the phone has (size via 1-byte range GET)", sk.sum.skipped >= 8 && sk.log.contains("size probe"), sk.sum.toString());
+            } finally {
+                sd = realSd;
+            }
+        }
+    }
 
+    static void guardTests2() throws Exception {
+        System.out.println("== M, second half: recording guard (msg_id=13; camera SD is a copy)");
+        {
+            File realSd = sd;
+            File sdM = new File(scratch, "case-M6sd");
+            try {
+                deleteTree(sdM); copyTree(realSd, sdM); sd = sdM;
+                // Mock records 320 KB/s; --rec-roll-kb 256 closes a "full" clip every ~0.8 s; estClipBytes = 256 KB.
+                java.util.function.Consumer<Config> g = c -> { c.recordGuard = true; c.recordSlackMs = 600; c.recordVerifyMs = 1500;
+                    c.recordTickMs = 700; c.recordLivenessMs = 4000; c.liveFollowMs = 3000; c.estClipBytes = 256 * 1024; c.maxRateBytesPerSec = 1L << 20; };
                 deleteTree(sdM); copyTree(realSd, sdM);
                 Result bo = runCase("M6", false, null, c -> { g.accept(c); c.backlog = false; }, "--rec-model", "--rec-roll-kb", "256");
                 check("backlog off: only the recent clip (12 h before the newest) + live clips; older ones left", new File(bo.out, "Normal/20261210_0017_CAM.MP4").isFile()
@@ -489,7 +609,9 @@ public class HarnessTest {
                 sd = realSd;
             }
         }
+    }
 
+    static void probeTests() throws Exception {
         System.out.println("== P: probe start (no listing; the camera keeps recording)");
         {
             File realSd = sd;
@@ -530,101 +652,110 @@ public class HarnessTest {
                 check("partial queued first", p.log.indexOf("FILE 1/") >= 0 && p.log.substring(p.log.indexOf("FILE 1/")).startsWith("FILE 1/" ) && p.log.matches("(?s).*FILE 1/\\d+ " + day + "_0004.*"), "");
                 check("live clips after the boot clip tracked and downloaded", p.sum.liveClips >= 2 && p.log.contains(" started): queued first") && p.sum.failed == 0, p.sum.toString());
 
-                // Nothing on the phone to start from: falls back to the listing.
+                // Empty phone folder: starts from the first clip of the day, still without a listing.
+                File sdQ = new File(scratch, "case-P2sd");  // fresh card: case P's was cut off mid-recording
+                deleteTree(sdQ);
+                new File(sdQ, "Normal").mkdirs();
+                for (int i = 1; i <= 5; i++) Files.write(new File(sdQ, String.format("Normal/%s_%04d_CAM.MP4", day, i)).toPath(), clip[i]);
+                sd = sdQ;
                 File oQ = new File(scratch, "case-P2/out");
                 deleteTree(oQ);
                 Result q = runCase("P2", false, oQ, g, "--rec-model", "--rec-at-boot", "--rec-roll-kb", "256");
-                check("probe start with an empty phone folder falls back to one listing", q.log.contains("listing instead") && q.mockLog.contains("msg_id=9"), q.sum.toString());
+                check("empty phone folder: starts by date, no listing, no msg_id=13", q.log.contains("(by date): ") && !q.mockLog.contains("msg_id=9")
+                        && !q.mockLog.contains("msg_id=13") && q.sum.recording != null && q.sum.recording.startsWith("recorded throughout"), q.sum + " | " + q.sum.recording);
+                check("empty phone folder: today's clips downloaded whole", sameClips(oQ, day, clip, 1, 5) && q.sum.failed == 0, q.sum.toString());
+
+                // Parked for days: only an old clip on the phone, and the camera has old clips and today's.
+                String old = dayBefore(5), two = dayBefore(2);
+                File sdR = new File(scratch, "case-P3sd");
+                deleteTree(sdR);
+                new File(sdR, "Normal").mkdirs();
+                Files.write(new File(sdR, "Normal/" + old + "_0001_CAM.MP4").toPath(), clip[4]);
+                Files.write(new File(sdR, "Normal/" + old + "_0002_CAM.MP4").toPath(), clip[5]);
+                for (int i = 1; i <= 2; i++) Files.write(new File(sdR, String.format("Normal/%s_%04d_CAM.MP4", day, i)).toPath(), clip[i]);
+                File oR = new File(scratch, "case-P3/out");
+                deleteTree(oR);
+                new File(oR, "Normal").mkdirs();
+                Files.write(new File(oR, "Normal/" + old + "_0001_CAM.MP4").toPath(), clip[4]);
+                sd = sdR;
+                Result t = runCase("P3", false, oR, g, "--rec-model", "--rec-at-boot", "--rec-roll-kb", "256");
+                check("parked for days: no listing, no msg_id=13, recorded throughout", t.log.contains("(by date): ") && !t.mockLog.contains("msg_id=9")
+                        && !t.mockLog.contains("msg_id=13") && t.sum.recording != null && t.sum.recording.startsWith("recorded throughout"), t.sum + " | " + t.sum.recording);
+                check("parked for days: today's clips and live clips downloaded, old ones left", sameClips(oR, day, clip, 1, 2) && t.sum.liveClips >= 2
+                        && t.sum.failed == 0 && !new File(oR, "Normal/" + old + "_0002_CAM.MP4").exists(), t.sum.toString());
+
+                // Camera clock wrong: nothing dated recently, or the newest clip found by date isn't from today -> listing.
+                for (String stale : new String[]{dayBefore(30), two}) {
+                    boolean far = !stale.equals(two);
+                    File sdS = new File(scratch, "case-P4sd");
+                    deleteTree(sdS);
+                    new File(sdS, "Normal").mkdirs();
+                    Files.write(new File(sdS, "Normal/" + stale + "_0001_CAM.MP4").toPath(), clip[1]);
+                    sd = sdS;
+                    File oS = new File(scratch, "case-P4" + (far ? "a" : "b") + "/out");
+                    deleteTree(oS);
+                    new File(oS, "Normal").mkdirs();
+                    Files.write(new File(oS, "Normal/" + dayBefore(40) + "_0001_CAM.MP4").toPath(), clip[4]);
+                    Result u = runCase(far ? "P4a" : "P4b", false, oS, g, "--rec-model", "--rec-at-boot", "--rec-roll-kb", "256");
+                    check("camera dated " + (far ? "30" : "2") + " days back falls back to a listing", u.mockLog.contains("msg_id=9")
+                            && u.log.contains(far ? "nothing on the camera after" : "not from today"), u.sum.toString());
+                }
             } finally {
                 sd = realSd;
             }
         }
+    }
 
-        System.out.println("== I: keepalive reconnects after the camera drops the connection");
-        {
-            int base = portBase; portBase += 10;
-            File mlog = new File(scratch, "case-I.mock.log");
-            Process mock = startMock(mlog, base, "--ka-drop-after", "3");
+    /** pause()/abort() while the request is still opening: HttpURLConnection then throws an unchecked exception. */
+    static void pauseRaceTests() throws Exception {
+        System.out.println("== Pause or abort while a download is opening");
+        for (boolean abort : new boolean[]{false, true}) {
+            java.util.concurrent.CountDownLatch opening = new java.util.concurrent.CountDownLatch(1), cut = new java.util.concurrent.CountDownLatch(1);
+            NetFactory nf = new NetFactory() {
+                public Socket openSocket(String h, int p, int t) throws IOException { throw new IOException("unused"); }
+                public java.net.HttpURLConnection openHttp(java.net.URL u) {
+                    return new java.net.HttpURLConnection(u) {
+                        public void connect() {}
+                        public boolean usingProxy() { return false; }
+                        public void disconnect() { cut.countDown(); }
+                        public int getResponseCode() {
+                            opening.countDown();
+                            try { cut.await(); } catch (InterruptedException ignored) {}
+                            throw new NullPointerException("this.http is null");
+                        }
+                    };
+                }
+            };
+            Config c = cfgFor(1, scratch);
+            Downloader d = new Downloader(c, nf, m -> {});
+            Thread t = new Thread(() -> {
+                try { opening.await(); } catch (InterruptedException ignored) {}
+                if (abort) d.abort(); else d.pause();
+            });
+            t.start();
+            Throwable got = null;
             try {
-                KeepAlive ka = new KeepAlive(new PlainNetFactory(), m -> {}, "127.0.0.1", base + 1, 100);
-                ka.start();
-                Thread.sleep(2000);
-                ka.close();
-                String ml = new String(Files.readAllBytes(mlog.toPath()));
-                check("reconnected at least twice (>=3 connections)", ka.connects >= 3 && ml.contains("connection #3"), "connects=" + ka.connects);
-                check("sent many messages and drained replies", ka.sends >= 8 && ka.replyBytes >= 15, "sends=" + ka.sends + " reply=" + ka.replyBytes);
-            } finally { mock.destroy(); mock.waitFor(); }
+                d.fetch("/Normal/X_CAM.MP4", new File(scratch, "race/X_CAM.MP4"), -1, 0, new Downloader.Counter() {
+                    public void resumed(long n) {}
+                    public void add(long n) {}
+                });
+            } catch (Throwable x) { got = x; }
+            t.join();
+            check(abort ? "abort while opening -> IOException" : "pause while opening -> PausedException (resumes later)",
+                    abort ? got instanceof IOException && !(got instanceof Downloader.PausedException) : got instanceof Downloader.PausedException, "" + got);
         }
+    }
 
-        System.out.println("== J: low-storage guard");
-        r = runCase("J", false, null, c -> c.minFreeBytes = Long.MAX_VALUE);
-        check("stops with low-storage reason", r.sum.stopReason.startsWith("low storage") && r.sum.downloaded == 0, r.sum.toString());
+    static String dayBefore(int n) {
+        return java.time.LocalDate.now().minusDays(n).format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE);
+    }
 
-        System.out.println("== K: subnet scan finds the mock camera on 127.0.0.0/24");
-        {
-            int base = portBase; portBase += 10;
-            File mlog = new File(scratch, "case-K.mock.log");
-            Process mock = startMock(mlog, base);
-            try {
-                List<String> lines = new ArrayList<>();
-                SubnetScanner sc = new SubnetScanner(lines::add, 32, 300);
-                String ip = sc.find("127.0.0", base, Collections.<String>emptyList(), 15000, 1000, () -> false);
-                check("finds 127.0.0.1", "127.0.0.1".equals(ip), "" + ip + " " + lines);
-                String none = sc.scanOnce("127.0.0", base, List.of("127.0.0.1"), () -> false);
-                check("skips our own IP", none == null, "" + none);
-                String wrong = sc.scanOnce("127.0.0", base + 5, null, () -> false);
-                check("nothing on a closed port", wrong == null, "" + wrong);
-                check("prefixOf", "192.168.43".equals(SubnetScanner.prefixOf("192.168.43.1")), "");
-            } finally { mock.destroy(); mock.waitFor(); }
+    static boolean sameClips(File out, String day, byte[][] clip, int from, int to) throws IOException {
+        for (int i = from; i <= to; i++) {
+            File f = new File(out, String.format("Normal/%s_%04d_CAM.MP4", day, i));
+            if (!f.isFile() || !Arrays.equals(Files.readAllBytes(f.toPath()), clip[i])) return false;
         }
-
-
-        System.out.println("\n== Root helper (link=iface): status parsing, script syntax, installer");
-        {
-            M2Link.Status ok = M2Link.parse("M2LINK OK iface=wlan1 phy=phy1 freq=5180 ip=192.168.42.2 assoc_s=7");
-            check("parse OK + key=values", ok != null && ok.kind == M2Link.Kind.OK && "5180".equals(ok.kv.get("freq")) && "wlan1".equals(ok.kv.get("iface")), "" + ok);
-            M2Link.Status f = M2Link.parse("M2LINK FAIL assoc_timeout wpa_state=SCANNING after 20s");
-            check("parse FAIL reason/detail", f != null && f.kind == M2Link.Kind.FAIL && f.reason.equals("assoc_timeout") && f.detail.startsWith("wpa_state=SCANNING"), "" + f);
-            M2Link.Status f2 = M2Link.parse("  M2LINK FAIL chroot_not_mounted");
-            check("parse FAIL without detail", f2 != null && f2.reason.equals("chroot_not_mounted") && f2.detail.isEmpty(), "" + f2);
-            check("parse DOWN / INFO / LOG", M2Link.parse("M2LINK DOWN OK").kind == M2Link.Kind.DOWN && M2Link.parse("M2LINK INFO rule pref 9000 removed").kind == M2Link.Kind.INFO
-                    && M2Link.parse("M2LINK LOG wlan1: CTRL-EVENT").kind == M2Link.Kind.LOG, "");
-            check("non-M2LINK lines ignored", M2Link.parse("su: permission denied") == null && M2Link.parse(null) == null && M2Link.parse("XM2LINK OK") == null, "");
-            check("shellQuote", M2Link.shellQuote("a'b c").equals("'a'\\''b c'"), M2Link.shellQuote("a'b c"));
-            File sh = new File(scratch, "m2link.sh");
-            Files.write(sh.toPath(), M2Link.SCRIPT.getBytes("UTF-8"));
-            Process p = new ProcessBuilder("sh", "-n", sh.getPath()).redirectErrorStream(true).start();
-            String out = new String(p.getInputStream().readAllBytes());
-            check("script passes sh -n", p.waitFor() == 0, out);
-            File fakeChroot = new File(scratch, "fakechroot");
-            deleteTree(fakeChroot);
-            RootLink rl = new RootLink(m -> System.out.println("    log: " + m), fakeChroot.getPath());
-            rl.suPrefix = new String[]{"sh", "-c"};
-            RootLink.Result ir = rl.install();
-            File inst = new File(fakeChroot, "var/lib/dashcamsync/m2link.sh");
-            check("install writes the script (exit 0)", ir.exit == 0 && !ir.suFailed && inst.isFile() && new String(Files.readAllBytes(inst.toPath()), "UTF-8").equals(M2Link.SCRIPT), "exit " + ir.exit);
-            check("script mode 700", Files.getPosixFilePermissions(inst.toPath()).equals(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")), "");
-            RootLink missing = new RootLink(m -> {}, fakeChroot.getPath());
-            missing.suPrefix = new String[]{"/nonexistent/su", "-c"};
-            check("missing su -> suFailed", missing.install().suFailed, "");
-            File fakeSu = new File(scratch, "fakesu.sh");
-            Files.write(fakeSu.toPath(), "#!/bin/sh\necho 'su: Permission denied' >&2\nexit 1\n".getBytes());
-            fakeSu.setExecutable(true);
-            RootLink denied = new RootLink(m -> {}, fakeChroot.getPath());
-            denied.suPrefix = new String[]{fakeSu.getPath(), "-c"};
-            RootLink.Result dr = denied.install();
-            check("denied su -> suFailed + clear message", dr.suFailed && dr.failure().equals(RootLink.SU_DENIED), dr.failure());
-            File fakeHelper = new File(scratch, "fakehelper.sh");
-            Files.write(fakeHelper.toPath(), "#!/bin/sh\ncat >/dev/null\necho 'M2LINK INFO hello'\necho 'M2LINK FAIL assoc_timeout wpa_state=SCANNING'\nexit 1\n".getBytes());
-            fakeHelper.setExecutable(true);
-            RootLink fh = new RootLink(m -> {}, fakeChroot.getPath());
-            fh.suPrefix = new String[]{fakeHelper.getPath(), "-c"};
-            RootLink.Result ur = fh.up("M2-X", "secretpw1", "wlan1", "5180", 5000);
-            check("helper FAIL surfaces reason", !ur.ok() && !ur.suFailed && ur.failure().startsWith("assoc_timeout"), ur.failure());
-        }
-
-        System.out.println("\nRESULT: " + pass + " passed, " + fail + " failed");
-        System.exit(fail == 0 ? 0 : 1);
+        return true;
     }
 
     static void seedPart(File out, String rel, int bytes) throws IOException {

@@ -11,6 +11,11 @@ The camera speaks a Novatek HTTP API on port 80 (listing `msg_id=9`, file info `
 Range) plus a TCP keepalive on port 3333; see `SPEC.md` and `../dashcam-backup/PROTOCOL.md`. Every request is
 logged to `sync.log` in the app's files directory (1 MB, rotated once) and to logcat (tag `DashcamSync`).
 
+Finding new clips (`probe_start`, on by default): asking the camera for its clip list stops it recording for a few
+seconds and leaves a 1 s and a 30 s clip, so the app probes the predicted clip names instead, starting from the newest
+clip on the phone. If the phone has no recent clip (car parked for days, first run), it starts from the first clip of
+each recent day. It asks for the list only when that finds nothing current, such as with a wrong camera clock.
+
 Selection: favorites and photos always; event and normal clips from the last N days, plus any clip dated in the
 future (the camera clock is unreliable). Order: event, favorites, photos, normal newest first.
 

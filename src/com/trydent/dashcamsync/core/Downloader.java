@@ -113,6 +113,12 @@ public final class Downloader {
         } catch (IOException x) {
             if (pauseReq) { pauseReq = false; throw new PausedException(); }
             throw x;
+        } catch (RuntimeException x) {
+            // pause()/abort() disconnect from another thread; while the request is still opening, HttpURLConnection can
+            // fail with an unchecked exception (seen: NullPointerException) instead of an IOException.
+            if (pauseReq) { pauseReq = false; throw new PausedException(); }
+            if (aborted) throw new IOException("aborted", x);
+            throw x;
         }
     }
 

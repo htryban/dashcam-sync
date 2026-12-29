@@ -281,7 +281,8 @@ public final class SyncEngine {
      * predicted names (same date +1/+2, then each following date's _0001 up to tomorrow by the phone clock); the last
      * clip found is the one being written and is left to the tracker. Also takes back half-finished downloads and holes
      * (names between two clips of the same date on the phone that the phone lacks), within catchupMaxMs. Order like
-     * selectRecent: partials oldest first, then the rest newest first. Returns null to fall back to a listing.
+     * selectRecent: partials oldest first, then the rest newest first. With no recent clip on the phone it starts from
+     * the first clip of each recent day. Returns null to fall back to a listing.
      */
     private List<Entry> discover(Summary sum) throws IOException {
         long now = cfg.now();
@@ -289,10 +290,12 @@ public final class SyncEngine {
         String[] files = dir.list();
         Set<String> have = new HashSet<>(), parts = new HashSet<>();
         String seed = null;
+        boolean anyClip = false;
         for (String f : files == null ? new String[0] : files) {
             boolean part = f.endsWith(".part");
             String n = part ? f.substring(0, f.length() - 5) : f;
             if (!CLIP.matcher(n).matches()) continue;
+            anyClip = true;
             long d = Listing.parseNameDate(n);
             if (d < 0 || d > now + DAY || now - d > cfg.catchupMaxMs + DAY) continue;
             if (part) parts.add(n);
@@ -300,9 +303,13 @@ public final class SyncEngine {
             else continue;
             if (seed == null || n.compareTo(seed) > 0) seed = n;
         }
-        if (seed == null) {
-            log.log("probe start: no recent clip on the phone to start from; listing instead");
-            return null;
+        // Nothing recent on the phone (car parked for days, or a first run). The camera numbers clips from _0001 every
+        // day, so start before the first clip of the oldest day still wanted instead of listing, which stops recording.
+        boolean byDate = seed == null;
+        if (byDate) {
+            long back = anyClip ? Math.max(cfg.lookbackMs, cfg.catchupMaxMs) : cfg.lookbackMs;
+            seed = new SimpleDateFormat("yyyyMMdd", Locale.US).format(new Date(now - back)) + "_0000_CAM.MP4";
+            log.log("probe start: no recent clip on the phone; trying the first clip of each day from " + seed.substring(0, 8));
         }
         long tp = System.nanoTime();
         int probes = 0;
@@ -325,13 +332,19 @@ public final class SyncEngine {
         }
         Found open = found.remove(found.size() - 1);
         String openName = open.category.equals("Event") ? cur : open.name;
+        // Without a clip of ours to follow, the last one found must be from now (an hour of clock error allowed), or it
+        // is an old clip and the camera is writing somewhere else.
+        if (byDate && Listing.parseNameDate(openName) + DAY < now - 3_600_000L) {
+            log.log("probe start: the newest clip found is " + open.path + ", not from today (camera clock wrong?); listing instead");
+            return null;
+        }
         // lastClosed must be a Normal-style name for nextNames(); an event copy's key is the predicted Normal name.
         lastClosed = found.isEmpty() ? seed : keyOf(found.get(found.size() - 1));
         noteStart(openName, open, System.currentTimeMillis());
         seenSize.put(open.path, open.size);  // not in knownNames: the tracker queues it when it closes
         knownNames.addAll(have);
         knownNames.addAll(parts);
-        log.log("probe start: from " + seed + " (newest on the phone): " + found.size() + " new closed clip(s), " + open.path + " being written ("
+        log.log("probe start: from " + seed + (byDate ? " (by date): " : " (newest on the phone): ") + found.size() + " new closed clip(s), " + open.path + " being written ("
                 + open.size + " B)");
         List<Entry> fresh = new ArrayList<>(), back = new ArrayList<>();
         for (Found f : found) if (knownNames.add(f.name)) fresh.add(probedEntry(f, keyOf(f)));
@@ -558,6 +571,7 @@ public final class SyncEngine {
         for (Entry e : r.entries) if (e.isVideo() && !knownNames.contains(e.name)) fresh.add(e);
         Collections.sort(fresh, (x, y) -> y.name.compareTo(x.name));  // newest first
         long covered = 0;
+        boolean endsNow = true;  // still at the newest clip, not counting empty ones that had only just started
         StringBuilder b = new StringBuilder();
         for (Entry e : fresh) {
             NovatekClient.FileInfo fi = nc.fileInfo(e.path);
@@ -565,12 +579,13 @@ public final class SyncEngine {
             long dur = p.length >= 7 ? Json.lng(p[6].trim(), -1) : -1;
             if (dur > 0) covered += dur;
             if (fi != null) e.size = fi.size;
-            if (dur > 0 && e.time > 0 && !camOffsetExact && e == fresh.get(0)) {
+            if (dur > 0 && e.time > 0 && !camOffsetExact && endsNow) {
                 // The listing just closed this clip, so it ended about now (camera time e.time + dur).
                 camOffset = e.time + dur - listedAt;
                 camOffsetExact = true;
                 log.log(String.format(Locale.US, "camera clock is %+.0f s from the phone", camOffset / 1000.0));
             }
+            if (dur != 0) endsNow = false;
             b.append(' ').append(e.name).append('=').append(dur < 0 ? "?" : (dur / 1000) + "s")
                     .append('/').append(fi == null ? -1 : fi.size >> 20).append("MB");
             knownNames.add(e.name);
